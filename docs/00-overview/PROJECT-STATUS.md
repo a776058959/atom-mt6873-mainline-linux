@@ -234,7 +234,7 @@ recovery。写回原厂 recovery 不需要单独确认；刷新诊断 recovery �
 | 构建与 recovery 流程 | 已建立并多次实机使用 | v6.18.59 完整构建、DTB/dt_table、recovery-only 测试、pstore/expdb 采集、原厂 recovery 写回 | 长期 CI 配额与公开/私有证据边界维护 |
 | 内核启动/UART | 已硬件验证 | 主线内核启动到 initramfs；topckgen/infracfg/apmixed/UART0/UART1 绑定正确；ttyS0 console | 物理串口收发、长期 console |
 | PMIC/SPMI/regulator | 已硬件验证 | MT6359 MFD/regulator、MT6315 VGPU、VSRAM；V110 修复 MFG ref parent；V115 满载电压稳定 | 完整 regulator coupling、冷启动时序、suspend/resume |
-| UFS | 已硬件验证基础只读 | UFS host/PHY probe；3 LUN、60 分区；4 KiB 重复只读；分区签名；ext4/loop/APEX 只读 | 任意扇区、写入、文件系统持久化、suspend/resume、错误恢复 |
+| UFS | 已硬件验证基础只读 + 文件系统可写（跨重启持久化已验证） | UFS host/PHY probe；3 LUN、60 分区；4 KiB 重复只读；分区签名；ext4/loop/APEX 只读；V215 只读挂载 `cust`(sdc58) 与 `cache`(sdc47)；V220 把 overlay upper 放到 `cache`（`upperdir=/cache/overlay-upper`），**一次重启后 `/root` 标记文件仍在 —— UFS 上的 ext4 写入与持久化已验证** | 裸扇区任意写入、多块/长时间写一致性、`cust` 改为可写挂载（当前仍 ro）、suspend/resume、错误恢复 |
 | USB host/xHCI | 已硬件验证外接 U 盘 | xHCI/TPHY/IPPC probe；USB2/USB3 root hub；V138 SanDisk U 盘 high-speed 枚举、`/dev/sdd` 首 4 KiB 只读、OTG VBUS 5.05V | USB3 设备、热插拔、写入/文件系统、suspend/resume |
 | USB device/gadget | 已硬件验证 CDC ACM | MTU3/T-PHY peripheral high-speed；Windows CDC ACM（COM9/COM10）；双向 PING/ACK；全程不拔线可枚举 | USB3 gadget、host/device 切换、热插拔、suspend/resume |
 | I2C/SPI/MT6360 | 部分硬件验证 | I2C5/MT6360 拓扑、时钟、IRQ；I2C0 控制器和 pinmux 可工作 | 完整 pinmux/eINT 生命周期、所有板级消费者 |
@@ -245,7 +245,7 @@ recovery。写回原厂 recovery 不需要单独确认；刷新诊断 recovery �
 | IOMMU/DMA 压力 | 第一轮已实机通过 | V130/V131：dmabuf 902 MHz、job IRQ 20506、DMA-API `error_count=0`；V132：CDC ACM 3/3；V138：xHCI host、SanDisk U 盘 high-speed、首 4 KiB 读取、OTG VBUS 5.05V；UFS 32 次读取一致；dma-buf 结束 0 objects；无 GPU/IOMMU fault | M4U 页表/IOVA、错误注入/恢复、USB3、热插拔、长期稳定性 |
 | 触摸/按键 | 触摸链路已验收 | V204：input1/event1，evdev MT-B；V207：libinput 关联 DSI-1；V208/V209：simple-touch 红/白点、双指/滑动正常；V210/V211：suspend/resume 后触摸恢复（post 531/568 条）；V212：IRQ 241=`mt6358-irq`，suspend 后 `top=2 status=0001` 属 PMIC 按键组，15 秒按键采集无事件 | 完整发行版；RTC/PMIC 提前唤醒归入按键线 |
 | 物理按键 | V214 已构建、刷入；三键事件链已由最新 pstore 实机日志证实 | `mt6779-keypad` 为 input0、`mtk-pmic-keys` 为 input1；最新 `console-ramoops-2` 含 `source=power` 与 `source=volume`，IRQ 计数为 PMIC 1/1、keypad 4，随后正常 `sysrq_b` 重启。旧 `console.txt` 是未按键的早一轮副本 | 物理按键基础输入链路完成；若做按键唤醒，应另行验证 `wakeup-source`/s2idle，不与本轮 evdev 上报结论混淆 |
-| 完整发行版 | 下一项（当前优先级） | V88/V89 已做只读 Arch + tmpfs overlay + systemd 探针 | rootfs 缺 `/bin/sh`、`systemctl`、`mount` 等基础工具；先修 rootfs，不能反过来当作内核验收依据 |
+| 完整发行版 | 已进桌面、可交互登录；根文件系统仍未整体可写 | V215 把 `cache` 的 `/usr/bin`+`/usr/share` bind 进 overlay 后 `/bin/sh`/`mount`/`systemctl` 可用；V216 `switch_root` 让 systemd 257 当 PID 1；V219 经 USB ACM 取得 `[root@atom ~]#`（multi-user active、0 failed unit）；V220 overlay upper 移到 `cache`，一次重启后标记文件仍在；V221/V222 Weston 开机自启（DRM/DSI-1 1080x2400） | 持久化根文件系统（`cust` 仍 ro + overlay）、完整 `fstab` 与厂商单元、真实应用负载 |
 | 摄像头/音频/无线等 | 未移植 | 已隔离不兼容的继承 MT8192 消费者 | 依据 MT6873 原厂资料逐个子系统推进 |
 
 证据等级不能互相替代：
@@ -1121,7 +1121,7 @@ V142 修复 MIPI TX PLL：把带延时的上电/下电序列从
 | Panfrost | GPU buffer mapping、job、MMU fault | V129 job 正常；MMU 压力和 fault 恢复未验证 |
 | MediaTek DRM | framebuffer DMA、OVL/RDMA 实际读取 | V127/V129 已间接验证 pixel output；显式 DMA debug 未做 |
 | GPU -> KMS | DMA-BUF 导入、共享映射、同步 | V129 已验证基本路径；多 buffer/fence 未验证 |
-| UFS | 数据缓冲区 DMA、长时间读写一致性 | 4 KiB 只读已验证；多块/长时间/写入未验证 |
+| UFS | 数据缓冲区 DMA、长时间读写一致性 | 4 KiB 只读已验证；V220 经 `cache` 的 ext4 写入与跨重启持久化已验证；DMA 层面的多块/长时间读写未验证 |
 | USB Host | xHCI DMA、外设实际传输 | root hub 已验证；实际外设传输未验证 |
 | USB Gadget | MTU3 DMA、buffer 生命周期 | CDC ACM 已验证；压力和错误恢复未验证 |
 
