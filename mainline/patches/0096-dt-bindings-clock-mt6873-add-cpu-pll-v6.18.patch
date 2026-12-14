@@ -1,0 +1,25 @@
+diff --git a/include/dt-bindings/clock/mt6873-clk.h b/include/dt-bindings/clock/mt6873-clk.h
+index e880046..394f468 100644
+--- a/include/dt-bindings/clock/mt6873-clk.h
++++ b/include/dt-bindings/clock/mt6873-clk.h
+@@ -53,6 +53,9 @@
+ #define CLK_TOP_NR_CLK			171
+ 
+ /* APMIXEDSYS clock IDs. */
++#define CLK_APMIXED_ARMPLL_LL		5
++#define CLK_APMIXED_ARMPLL_BL		7
++#define CLK_APMIXED_CCIPLL		8
+ #define CLK_APMIXED_MAINPLL		1
+ #define CLK_APMIXED_UNIVPLL		2
+ #define CLK_APMIXED_MSDCPLL		3
+@@ -141,4 +144,10 @@
+ #define CLK_MM_32KHZ			37
+ #define CLK_MM_NR_CLK			38
+ 
++/* MCUSYS clock IDs. */
++#define CLK_MCU_ARMPLL_LL_SEL		0
++#define CLK_MCU_ARMPLL_BL_SEL		1
++#define CLK_MCU_ARMPLL_BUS_SEL		2
++#define CLK_MCU_NR_CLK			3
++
+ #endif /* _DT_BINDINGS_CLK_MT6873_H */

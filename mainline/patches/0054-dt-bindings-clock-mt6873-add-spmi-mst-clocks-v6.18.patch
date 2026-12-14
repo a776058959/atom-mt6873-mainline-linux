@@ -1,0 +1,24 @@
+diff --git a/include/dt-bindings/clock/mt6873-clk.h b/include/dt-bindings/clock/mt6873-clk.h
+index 05ce6a5..1e4cc03 100644
+--- a/include/dt-bindings/clock/mt6873-clk.h
++++ b/include/dt-bindings/clock/mt6873-clk.h
+@@ -15,6 +15,7 @@
+ #define CLK_TOP_MUX_USB_TOP		43
+ #define CLK_TOP_MUX_SSUSB_XHCI		44
+ #define CLK_TOP_MUX_I2C			45
++#define CLK_TOP_MUX_SPMI_MST		66
+ #define CLK_TOP_MUX_AES_UFSFDE		54
+ #define CLK_TOP_MUX_UFS			55
+ #define CLK_TOP_MAINPLL_D4		72
+@@ -41,6 +42,11 @@
+ #define CLK_TOP_MSDCPLL_D2		129
+ #define CLK_TOP_MSDCPLL_D4		130
+ #define CLK_TOP_OSC_D4			133
++#define CLK_TOP_OSC_D8			134
++#define CLK_TOP_OSC_D10			135
++#define CLK_TOP_OSC_D16			136
++#define CLK_TOP_OSC_D20			137
++#define CLK_TOP_F26M_CK_D2		140
+ #define CLK_TOP_NR_CLK			171
+ 
+ /* APMIXEDSYS clock IDs. */

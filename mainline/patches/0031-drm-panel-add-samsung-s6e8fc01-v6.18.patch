@@ -263,7 +263,7 @@ new file mode 100644
 +}
 +
 +static const struct drm_display_mode s6e8fc01_mode = {
-+	.clock = 179222,
++	.clock = 169858,
 +	.hdisplay = 1080,
 +	.hsync_start = 1080 + 48,
 +	.hsync_end = 1080 + 48 + 14,

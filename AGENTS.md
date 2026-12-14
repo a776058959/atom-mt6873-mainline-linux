@@ -3,7 +3,9 @@
 ## Scope
 
 This repository contains mainline Linux support for the Redmi 10X 5G
-(`atom`, `M2004J7AC`, MT6873).
+(`atom`, `M2004J7AC`). The device reports the MT6875 hardware variant while
+MediaTek platform code and many DT compatibles use the shared MT6873-family
+name. Keep those two naming levels distinct.
 
 - Target mainline Linux, not an Android kernel or full Android runtime.
 - MT8192 is a reference platform only.

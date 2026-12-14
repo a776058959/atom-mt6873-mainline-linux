@@ -1,0 +1,295 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index abb3d16..8dbc543 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -681,6 +681,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	int ret;
+ 	u32 bit_per_pixel;
+ 
++	dev_info(dev, "poweron: enter refcount=%d\n", dsi->refcount);
+ 	if (++dsi->refcount != 1)
+ 		return 0;
+ 
+@@ -736,6 +737,9 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	mtk_dsi_config_vdo_timing(dsi);
+ 	mtk_dsi_set_interrupt_enable(dsi);
+ 
++	dev_info(dev, "poweron: done refcount=%d start=%08x intsta=%08x\n",
++		 dsi->refcount, readl(dsi->regs + DSI_START),
++		 readl(dsi->regs + DSI_INTSTA));
+ 	return 0;
+ err_disable_engine_clk:
+ 	clk_disable_unprepare(dsi->engine_clk);
+@@ -748,6 +752,7 @@ err_refcount:
+ 
+ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ {
++	dev_info(dsi->dev, "poweroff: enter refcount=%d\n", dsi->refcount);
+ 	if (WARN_ON(dsi->refcount == 0))
+ 		return;
+ 
+@@ -778,6 +783,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 	phy_power_off(dsi->phy);
+ 
+ 	dsi->lanes_ready = false;
++	dev_info(dsi->dev, "poweroff: done refcount=%d\n", dsi->refcount);
+ }
+ 
+ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+@@ -797,6 +803,8 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+ 
+ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
+ {
++	dev_info(dsi->dev, "output enable: enter enabled=%d refcount=%d\n",
++		 dsi->enabled, dsi->refcount);
+ 	if (dsi->enabled)
+ 		return;
+ 
+@@ -807,10 +815,14 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
+ 	mtk_dsi_start(dsi);
+ 
+ 	dsi->enabled = true;
++	dev_info(dsi->dev, "output enable: done start=%08x intsta=%08x\n",
++		 readl(dsi->regs + DSI_START),
++		 readl(dsi->regs + DSI_INTSTA));
+ }
+ 
+ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
+ {
++	dev_info(dsi->dev, "output disable: enter enabled=%d\n", dsi->enabled);
+ 	if (!dsi->enabled)
+ 		return;
+ 
+@@ -850,6 +862,8 @@ static void mtk_dsi_bridge_atomic_enable(struct drm_bridge *bridge,
+ {
+ 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+ 
++	dev_info(dsi->dev, "bridge enable: refcount=%d enabled=%d\n",
++		 dsi->refcount, dsi->enabled);
+ 	if (dsi->refcount == 0)
+ 		return;
+ 
+@@ -862,6 +876,7 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+ 	int ret;
+ 
++	dev_info(dsi->dev, "bridge pre-enable: refcount=%d\n", dsi->refcount);
+ 	ret = mtk_dsi_poweron(dsi);
+ 	if (ret < 0)
+ 		DRM_ERROR("failed to power on dsi\n");
+@@ -872,6 +887,7 @@ static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
+ {
+ 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+ 
++	dev_info(dsi->dev, "bridge post-disable: refcount=%d\n", dsi->refcount);
+ 	mtk_dsi_poweroff(dsi);
+ }
+ 
+@@ -1135,8 +1151,12 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	void *src_addr;
+ 	u8 irq_flag = CMD_DONE_INT_FLAG;
+ 	u32 dsi_mode;
++	u8 cmd = 0;
+ 	int ret, i;
+ 
++	if (msg->tx_buf && msg->tx_len)
++		cmd = *((const u8 *)msg->tx_buf);
++
+ 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+ 	if (dsi_mode & MODE) {
+ 		mtk_dsi_stop(dsi);
+@@ -1193,6 +1213,11 @@ restore_dsi_mode:
+ 		mtk_dsi_start(dsi);
+ 	}
+ 
++	dev_info(dsi->dev,
++		 "host xfer: type=0x%02x cmd=0x%02x len=%zu ret=%d start=%08x intsta=%08x\n",
++		 msg->type, cmd, msg->tx_len, ret,
++		 readl(dsi->regs + DSI_START),
++		 readl(dsi->regs + DSI_INTSTA));
+ 	return ret < 0 ? ret : recv_cnt;
+ }
+ 
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c b/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
+index fe464e6..ddd6141 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
+@@ -70,6 +70,7 @@ static int s6e8fc01_on(struct s6e8fc01 *ctx)
+ 	int ret;
+ 
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x11);
++	dev_info(&ctx->dsi->dev, "on: 0x11 err=%d\n", dsi_ctx.accum_err);
+ 	mipi_dsi_msleep(&dsi_ctx, 20);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x35, 0x00);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0xfc, 0x5a, 0x5a);
+@@ -112,6 +113,7 @@ static int s6e8fc01_on(struct s6e8fc01 *ctx)
+ 	mipi_dsi_msleep(&dsi_ctx, 60);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x29);
+ 
++	dev_info(&ctx->dsi->dev, "on: done err=%d\n", dsi_ctx.accum_err);
+ 	return dsi_ctx.accum_err;
+ }
+ 
+@@ -132,6 +134,7 @@ static int s6e8fc01_prepare(struct drm_panel *panel)
+ 	struct s6e8fc01 *ctx = to_s6e8fc01(panel);
+ 	int ret;
+ 
++	dev_info(&ctx->dsi->dev, "prepare: enter prepared=%d\n", ctx->prepared);
+ 	if (ctx->prepared)
+ 		return 0;
+ 
+@@ -152,10 +155,12 @@ static int s6e8fc01_prepare(struct drm_panel *panel)
+ 	usleep_range(10000, 11000);
+ 
+ 	ret = s6e8fc01_on(ctx);
++	dev_info(&ctx->dsi->dev, "prepare: on ret=%d\n", ret);
+ 	if (ret)
+ 		goto err_power_off;
+ 
+ 	ctx->prepared = true;
++	dev_info(&ctx->dsi->dev, "prepare: exit ret=0 prepared=%d\n", ctx->prepared);
+ 	return 0;
+ 
+ err_power_off:
+@@ -163,6 +168,7 @@ err_power_off:
+ 	regulator_disable(ctx->supply);
+ err_disable:
+ 	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++	dev_info(&ctx->dsi->dev, "prepare: exit ret=%d prepared=%d\n", ret, ctx->prepared);
+ 	return ret;
+ }
+ 
+@@ -171,6 +177,7 @@ static int s6e8fc01_unprepare(struct drm_panel *panel)
+ 	struct s6e8fc01 *ctx = to_s6e8fc01(panel);
+ 	int ret;
+ 
++	dev_info(&ctx->dsi->dev, "unprepare: enter prepared=%d\n", ctx->prepared);
+ 	if (!ctx->prepared)
+ 		return 0;
+ 
+@@ -179,6 +186,7 @@ static int s6e8fc01_unprepare(struct drm_panel *panel)
+ 	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
+ 	regulator_disable(ctx->supply);
+ 	ctx->prepared = false;
++	dev_info(&ctx->dsi->dev, "unprepare: exit ret=%d prepared=%d\n", ret, ctx->prepared);
+ 
+ 	return ret;
+ }
+@@ -218,11 +226,18 @@ static int s6e8fc01_get_modes(struct drm_panel *panel,
+ static int s6e8fc01_backlight_update_status(struct backlight_device *bl)
+ {
+ 	struct s6e8fc01 *ctx = bl_get_data(bl);
++	int ret;
+ 
+-	if (!ctx->prepared)
++	if (!ctx->prepared) {
++		dev_info(&ctx->dsi->dev, "bl: skipped unprepared brightness=%d\n",
++			 backlight_get_brightness(bl));
+ 		return 0;
++	}
+ 
+-	return s6e8fc01_write_brightness(ctx, backlight_get_brightness(bl));
++	ret = s6e8fc01_write_brightness(ctx, backlight_get_brightness(bl));
++	dev_info(&ctx->dsi->dev, "bl: brightness=%d ret=%d\n",
++		 backlight_get_brightness(bl), ret);
++	return ret;
+ }
+ 
+ static const struct backlight_ops s6e8fc01_backlight_ops = {
+@@ -232,15 +247,27 @@ static const struct backlight_ops s6e8fc01_backlight_ops = {
+ static int s6e8fc01_enable(struct drm_panel *panel)
+ {
+ 	struct s6e8fc01 *ctx = to_s6e8fc01(panel);
++	int ret;
+ 
+-	return backlight_enable(ctx->backlight);
++	dev_info(&ctx->dsi->dev, "enable: prepared=%d brightness=%d power=%d\n",
++		 ctx->prepared, ctx->backlight->props.brightness,
++		 ctx->backlight->props.power);
++	ret = backlight_enable(ctx->backlight);
++	dev_info(&ctx->dsi->dev, "enable: ret=%d\n", ret);
++	return ret;
+ }
+ 
+ static int s6e8fc01_disable(struct drm_panel *panel)
+ {
+ 	struct s6e8fc01 *ctx = to_s6e8fc01(panel);
++	int ret;
+ 
+-	return backlight_disable(ctx->backlight);
++	dev_info(&ctx->dsi->dev, "disable: prepared=%d brightness=%d power=%d\n",
++		 ctx->prepared, ctx->backlight->props.brightness,
++		 ctx->backlight->props.power);
++	ret = backlight_disable(ctx->backlight);
++	dev_info(&ctx->dsi->dev, "disable: ret=%d\n", ret);
++	return ret;
+ }
+ 
+ static const struct backlight_properties s6e8fc01_backlight_props = {
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6873.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6873.c
+index ca9e9bf..c25cbfc 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6873.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6873.c
+@@ -67,6 +67,16 @@ static int mtk_mipi_tx_pll_prepare(struct clk_hw *hw)
+ 	unsigned int txdiv;
+ 	unsigned int txdiv0;
+ 
++	dev_info(mipi_tx->dev,
++		 "pll prep: enter rate=%u enabled=%d lane=%08x pwr=%08x con0=%08x con1=%08x con4=%08x sw=%08x\n",
++		 rate, mtk_mipi_tx_pll_is_enabled(hw),
++		 readl(base + MIPITX_LANE_CON),
++		 readl(base + MIPITX_PLL_PWR),
++		 readl(base + MIPITX_PLL_CON0),
++		 readl(base + MIPITX_PLL_CON1),
++		 readl(base + MIPITX_PLL_CON4),
++		 readl(base + MIPITX_SW_CTRL_CON4));
++
+ 	if (mtk_mipi_tx_pll_is_enabled(hw))
+ 		return 0;
+ 
+@@ -120,6 +130,15 @@ static int mtk_mipi_tx_pll_prepare(struct clk_hw *hw)
+ 	usleep_range(50, 100);
+ 	mtk_phy_set_bits(base + MIPITX_SW_CTRL_CON4, BIT(0));
+ 
++	dev_info(mipi_tx->dev,
++		 "pll prep: done lane=%08x pwr=%08x con0=%08x con1=%08x con4=%08x sw=%08x\n",
++		 readl(base + MIPITX_LANE_CON),
++		 readl(base + MIPITX_PLL_PWR),
++		 readl(base + MIPITX_PLL_CON0),
++		 readl(base + MIPITX_PLL_CON1),
++		 readl(base + MIPITX_PLL_CON4),
++		 readl(base + MIPITX_SW_CTRL_CON4));
++
+ 	return 0;
+ }
+ 
+@@ -128,6 +147,15 @@ static void mtk_mipi_tx_pll_unprepare(struct clk_hw *hw)
+ 	struct mtk_mipi_tx *mipi_tx = mtk_mipi_tx_from_clk_hw(hw);
+ 	void __iomem *base = mipi_tx->regs;
+ 
++	dev_info(mipi_tx->dev,
++		 "pll unprep: enter lane=%08x pwr=%08x con0=%08x con1=%08x con4=%08x sw=%08x\n",
++		 readl(base + MIPITX_LANE_CON),
++		 readl(base + MIPITX_PLL_PWR),
++		 readl(base + MIPITX_PLL_CON0),
++		 readl(base + MIPITX_PLL_CON1),
++		 readl(base + MIPITX_PLL_CON4),
++		 readl(base + MIPITX_SW_CTRL_CON4));
++
+ 	mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
+ 	mtk_phy_clear_bits(base + MIPITX_SW_CTRL_CON4, BIT(0));
+ 	mtk_phy_set_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_ISO_EN);
+@@ -135,6 +163,13 @@ static void mtk_mipi_tx_pll_unprepare(struct clk_hw *hw)
+ 
+ 	writel(0x3fff0180, base + MIPITX_LANE_CON);
+ 	writel(0x3fff0100, base + MIPITX_LANE_CON);
++
++	dev_info(mipi_tx->dev,
++		 "pll unprep: done lane=%08x pwr=%08x con1=%08x sw=%08x\n",
++		 readl(base + MIPITX_LANE_CON),
++		 readl(base + MIPITX_PLL_PWR),
++		 readl(base + MIPITX_PLL_CON1),
++		 readl(base + MIPITX_SW_CTRL_CON4));
+ }
+ 
+ static long mtk_mipi_tx_pll_round_rate(struct clk_hw *hw, unsigned long rate,

@@ -1,0 +1,15 @@
+diff --git a/Documentation/devicetree/bindings/clock/mediatek,mt6873-sys-clock.yaml b/Documentation/devicetree/bindings/clock/mediatek,mt6873-sys-clock.yaml
+index 6546888..b7b1a7c 100644
+--- a/Documentation/devicetree/bindings/clock/mediatek,mt6873-sys-clock.yaml
++++ b/Documentation/devicetree/bindings/clock/mediatek,mt6873-sys-clock.yaml
+@@ -40,6 +40,10 @@ properties:
+   '#clock-cells':
+     const: 1
+ 
++  assigned-clocks: true
++  assigned-clock-parents: true
++  clocks: true
++
+ required:
+   - compatible
+   - reg

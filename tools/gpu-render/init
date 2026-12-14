@@ -1,0 +1,422 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+TAG=ATOM-GPU-RENDER-V107
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev /run /tmp /arch
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mkdir -p /sys/kernel/debug
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "$TAG: $*" > "$KMSG"
+}
+
+value()
+{
+	if [ -r "$1" ]; then
+		head -n 1 "$1" 2>/dev/null
+	else
+		echo unavailable
+	fi
+}
+
+log_file()
+{
+	file=$1
+	prefix=$2
+	limit=$3
+
+	if [ ! -r "$file" ]; then
+		log "${prefix}=unavailable"
+		return
+	fi
+	tail -n "$limit" "$file" 2>/dev/null |
+		while IFS= read -r line; do
+			log "${prefix}=${line}"
+		done
+}
+
+regulator_uv_by_name()
+{
+	wanted=$1
+	for regulator in /sys/class/regulator/regulator.*; do
+		[ -r "$regulator/name" ] || continue
+		if [ "$(cat "$regulator/name")" = "$wanted" ]; then
+			value "$regulator/microvolts"
+			return
+		fi
+	done
+	echo unavailable
+}
+
+clock_hz()
+{
+	clock=$1
+	grep -E "^[[:space:]]*${clock}[[:space:]]" \
+		/sys/kernel/debug/clk/clk_summary 2>/dev/null |
+		awk 'NR == 1 { print $5 }' 2>/dev/null
+}
+
+snapshot()
+{
+	phase=$1
+	log "phase=$phase"
+	log "card0=$( [ -e /dev/dri/card0 ] && echo present || echo absent )"
+	log "renderD128=$( [ -e /dev/dri/renderD128 ] && echo present || echo absent )"
+	log "cust_mount=$(grep -q ' /arch ' /proc/mounts && echo mounted || echo absent)"
+
+	for regulator in /sys/class/regulator/regulator.*; do
+		[ -r "$regulator/name" ] || continue
+		name=$(cat "$regulator/name")
+		case "$name" in
+			Vgpu|vsram_others)
+				log "regulator=$name state=$(value "$regulator/state") microvolts=$(value "$regulator/microvolts") num_users=$(value "$regulator/num_users")"
+				;;
+		esac
+	done
+
+	grep -E 'mfgpll_ck|mfg_pll_sel|mfg_ref_sel|mfg_bg3d' \
+		/sys/kernel/debug/clk/clk_summary 2>/dev/null |
+		while IFS= read -r line; do
+			log "clock=$line"
+		done
+	grep -E 'mfg[0-6]|13000000.gpu' \
+		/sys/kernel/debug/pm_genpd/pm_genpd_summary 2>/dev/null |
+		head -n 80 |
+		while IFS= read -r line; do
+			log "genpd=$line"
+		done
+	if [ -r /sys/kernel/debug/opp/opp_summary ]; then
+		log_file /sys/kernel/debug/opp/opp_summary opp 160
+	else
+		log "opp_summary=absent"
+	fi
+	log "opp_debugfs=$( [ -d /sys/kernel/debug/opp ] && echo present || echo absent )"
+	for devfreq in /sys/class/devfreq/*; do
+		[ -e "$devfreq" ] || continue
+		name=$(value "$devfreq/name")
+		log "devfreq=$devfreq name=$name cur_freq=$(value "$devfreq/cur_freq") target_freq=$(value "$devfreq/target_freq") available_frequencies=$(value "$devfreq/available_frequencies") governor=$(value "$devfreq/governor")"
+		log_file "$devfreq/trans_stat" devfreq_trans 40
+	done
+	grep -iE 'panfrost|mali' /proc/interrupts 2>/dev/null |
+		while IFS= read -r line; do
+			log "irq=$line"
+		done
+}
+
+force_frequency()
+{
+	devfreq=/sys/class/devfreq/13000000.gpu
+	log "devfreq_dir=$( [ -d "$devfreq" ] && echo present || echo absent )"
+	[ -d "$devfreq" ] || return
+
+	log "devfreq_governors=$(value "$devfreq/available_governors")"
+	log "devfreq_polling_ms=$(value "$devfreq/polling_interval")"
+	log "devfreq_min_freq=$(value "$devfreq/min_freq")"
+	log "devfreq_max_freq=$(value "$devfreq/max_freq")"
+	log "devfreq_before=$(value "$devfreq/cur_freq")"
+
+	old_governor=$(value "$devfreq/governor")
+	echo userspace > "$devfreq/governor" 2>/dev/null
+	governor_rc=$?
+	log "governor_userspace_rc=$governor_rc"
+
+	force_one()
+	{
+		pair=$1
+		requested_hz=${pair%:*}
+		expected_uv=${pair#*:}
+		if [ "$governor_rc" -eq 0 ]; then
+			echo "$requested_hz" > "$devfreq/userspace/set_freq" 2>/dev/null
+			set_rc=$?
+		else
+			echo "$requested_hz" > "$devfreq/min_freq" 2>/dev/null
+			set_rc=$?
+		fi
+		sleep 1
+		actual_hz=$(value "$devfreq/cur_freq")
+		actual_uv=$(regulator_uv_by_name Vgpu)
+		if [ "$actual_hz" = "$requested_hz" ]; then
+			freq_match=yes
+		else
+			freq_match=no
+		fi
+		if [ "$actual_uv" = "$expected_uv" ]; then
+			volt_match=yes
+		else
+			volt_match=no
+		fi
+		log "opp_transition requested_hz=$requested_hz expected_uv=$expected_uv set_rc=$set_rc actual_hz=$actual_hz actual_uv=$actual_uv freq_match=$freq_match volt_match=$volt_match mfgpll_ck=$(clock_hz mfgpll_ck) mfg_pll_sel=$(clock_hz mfg_pll_sel) mfg_ref_sel=$(clock_hz mfg_ref_sel) mfg_bg3d=$(clock_hz mfg_bg3d)"
+	}
+
+	log "opp_direction=ascending"
+	for pair in \
+		358000000:562500 \
+		440000000:587500 \
+		523000000:600000 \
+		605000000:612500 \
+		688000000:625000 \
+		772000000:668750 \
+		855000000:700000 \
+		902000000:718750; do
+		force_one "$pair"
+	done
+
+	log "opp_direction=descending"
+	for pair in \
+		902000000:718750 \
+		855000000:700000 \
+		772000000:668750 \
+		688000000:625000 \
+		605000000:612500 \
+		523000000:600000 \
+		440000000:587500 \
+		358000000:562500; do
+		force_one "$pair"
+	done
+
+	snapshot forced_frequency
+
+	if [ "$old_governor" != "unavailable" ]; then
+		echo "$old_governor" > "$devfreq/governor" 2>/dev/null
+		log "governor_restore_rc=$?"
+	fi
+	sleep 2
+	log "devfreq_after_restore=$(value "$devfreq/cur_freq")"
+	snapshot restored_frequency
+}
+
+fixed_frequency()
+{
+	devfreq=/sys/class/devfreq/13000000.gpu
+	log "devfreq_dir=$( [ -d "$devfreq" ] && echo present || echo absent )"
+	[ -d "$devfreq" ] || return
+
+	old_governor=$(value "$devfreq/governor")
+	echo userspace > "$devfreq/governor" 2>/dev/null
+	governor_rc=$?
+	log "fixed_governor_userspace_rc=$governor_rc"
+	echo 902000000 > "$devfreq/userspace/set_freq" 2>/dev/null
+	log "fixed_set_freq_902_rc=$?"
+	sleep 2
+	log "fixed_devfreq=$(value "$devfreq/cur_freq") target=$(value "$devfreq/target_freq") vgpu_uv=$(regulator_uv_by_name Vgpu)"
+	snapshot fixed_902
+}
+
+restore_frequency()
+{
+	devfreq=/sys/class/devfreq/13000000.gpu
+	echo 358000000 > "$devfreq/userspace/set_freq" 2>/dev/null
+	log "restore_set_freq_358_rc=$?"
+	if [ "$old_governor" != "unavailable" ]; then
+		echo "$old_governor" > "$devfreq/governor" 2>/dev/null
+		log "restore_governor_rc=$?"
+	fi
+	sleep 2
+	log "restore_devfreq=$(value "$devfreq/cur_freq") target=$(value "$devfreq/target_freq") vgpu_uv=$(regulator_uv_by_name Vgpu)"
+}
+
+load_probe()
+{
+	devfreq=/sys/class/devfreq/13000000.gpu
+	log "load_probe cur_freq=$(value "$devfreq/cur_freq") target_freq=$(value "$devfreq/target_freq") vgpu_uv=$(regulator_uv_by_name Vgpu) mfgpll_ck=$(clock_hz mfgpll_ck) mfg_pll_sel=$(clock_hz mfg_pll_sel) mfg_ref_sel=$(clock_hz mfg_ref_sel) mfg_bg3d=$(clock_hz mfg_bg3d)"
+}
+
+log "marker=ATOM-GPU-RENDER-V107"
+log "purpose=Panfrost GLES render through Weston headless and Mesa"
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 180
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+count=0
+while [ ! -b /dev/sdc58 ] && [ "$count" -lt 60 ]; do
+	sleep 1
+	count=$((count + 1))
+done
+log "ufs_cust_wait_seconds=$count"
+if [ ! -b /dev/sdc58 ]; then
+	log "ufs_cust_device=absent"
+	snapshot failed_no_cust
+	kill "$watchdog_pid" 2>/dev/null
+	echo c > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
+fi
+
+mount -t ext4 -o ro,norecovery /dev/sdc58 /arch
+if [ "$?" -ne 0 ]; then
+	log "cust_mount=failed"
+	snapshot failed_mount
+	kill "$watchdog_pid" 2>/dev/null
+	echo c > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
+fi
+log "cust_mount=ok"
+
+mount -t tmpfs tmpfs /arch/mnt
+mkdir -p /arch/mnt/weston-runtime /arch/mnt/weston-pkg /arch/mnt/cache
+mount --bind /weston-pkg /arch/mnt/weston-pkg
+chmod 0700 /arch/mnt/weston-runtime
+cat > /arch/mnt/weston-runtime/50_mesa.json <<'EOF'
+{
+  "file_format_version": "1.0.0",
+  "ICD": {
+    "library_path": "/usr/lib/libEGL_mesa.so.0"
+  }
+}
+EOF
+mount -t tmpfs tmpfs /arch/run
+mkdir -p /arch/run/user/0
+chmod 0700 /arch/run/user/0
+mount --bind /proc /arch/proc
+mount --bind /sys /arch/sys
+mount --bind /dev /arch/dev
+
+export HOME=/root
+export XDG_RUNTIME_DIR=/run/user/0
+export XDG_CACHE_HOME=/mnt/cache
+export XDG_SEAT=seat0
+export LIBSEAT_BACKEND=seatd
+export LD_LIBRARY_PATH=/mnt/weston-pkg/usr/lib:/usr/lib
+export PATH=/mnt/weston-pkg/usr/bin:/mnt/weston-pkg/usr/lib/weston:/usr/bin:/bin
+export WESTON_DATA_DIR=/mnt/weston-pkg/usr/share/weston
+export WESTON_MODULE_MAP="headless-backend.so=/mnt/weston-pkg/usr/lib/libweston-15/headless-backend.so;gl-renderer.so=/mnt/weston-pkg/usr/lib/libweston-15/gl-renderer.so;desktop-shell.so=/mnt/weston-pkg/usr/lib/weston/desktop-shell.so;libexec_weston.so=/mnt/weston-pkg/usr/lib/weston/libexec_weston.so;weston-desktop-shell=/mnt/weston-pkg/usr/lib/weston/weston-desktop-shell"
+export LIBGL_DRIVERS_PATH=/usr/lib/dri
+export GBM_BACKENDS_PATH=/usr/lib/gbm
+export MESA_LOADER_DRIVER_OVERRIDE=panfrost
+export __EGL_VENDOR_LIBRARY_FILENAMES=/mnt/weston-runtime/50_mesa.json
+unset EGL_PLATFORM
+export EGL_LOG_LEVEL=debug
+export LIBGL_DEBUG=verbose
+export MESA_DEBUG=1
+export PANFROST_DEBUG=msgs
+
+log "egl_vendor_config=$__EGL_VENDOR_LIBRARY_FILENAMES"
+log "egl_vendor_present=$( [ -r "/arch$__EGL_VENDOR_LIBRARY_FILENAMES" ] && echo yes || echo no )"
+snapshot early
+force_frequency
+
+SEATD_VTBOUND=0 \
+	chroot /arch /mnt/weston-pkg/usr/bin/seatd -g root -l debug \
+	> /arch/mnt/weston-runtime/seatd.log 2>&1 &
+seatd_pid=$!
+log "seatd_pid=$seatd_pid"
+sleep 1
+
+chroot /arch /mnt/weston-pkg/usr/bin/weston \
+	--backend=headless \
+	--renderer=gl \
+	--width=1080 \
+	--height=2400 \
+	--socket=wayland-0 \
+	--idle-time=0 \
+	--no-config \
+	--log=/mnt/weston-runtime/weston.log \
+	> /arch/mnt/weston-runtime/weston-console.log 2>&1 &
+weston_pid=$!
+log "weston_pid=$weston_pid"
+
+wayland_socket=/arch/run/user/0/wayland-0
+count=0
+while [ ! -S "$wayland_socket" ] && [ "$count" -lt 30 ]; do
+	sleep 1
+	kill -0 "$weston_pid" 2>/dev/null || break
+	count=$((count + 1))
+done
+log "wayland_socket_wait_seconds=$count"
+log "wayland_socket=$( [ -S "$wayland_socket" ] && echo present || echo absent )"
+if kill -0 "$weston_pid" 2>/dev/null; then
+	log "weston_alive=yes"
+	sleep 2
+	snapshot weston_started
+else
+	wait "$weston_pid"
+	log "weston_alive=no exit_status=$?"
+fi
+
+client_pid=
+client_pids=
+client_count=4
+client_args="-f -b"
+if [ -S "$wayland_socket" ]; then
+	i=1
+	while [ "$i" -le "$client_count" ]; do
+		WAYLAND_DISPLAY=wayland-0 \
+		XDG_RUNTIME_DIR=/run/user/0 \
+			chroot /arch /mnt/weston-pkg/usr/bin/weston-simple-egl \
+			$client_args \
+			> "/arch/mnt/weston-runtime/weston-simple-egl-${i}.log" 2>&1 &
+		client_pid=$!
+		client_pids="$client_pids $client_pid"
+		log "simple_egl_pid[$i]=$client_pid"
+		i=$((i + 1))
+	done
+	log "simple_egl_args=$client_args"
+	i=0
+	while [ "$i" -lt 5 ]; do
+		sleep 3
+		load_probe
+		i=$((i + 1))
+	done
+	for client_pid in $client_pids; do
+		if kill -0 "$client_pid" 2>/dev/null; then
+			log "simple_egl_alive[$client_pid]=yes"
+		else
+			wait "$client_pid"
+			log "simple_egl_alive[$client_pid]=no exit_status=$?"
+		fi
+	done
+else
+	log "simple_egl=not_started"
+fi
+
+snapshot after_client
+log_file /arch/mnt/weston-runtime/weston.log weston_log 300
+log_file /arch/mnt/weston-runtime/weston-console.log weston_console 100
+for client_log in /arch/mnt/weston-runtime/weston-simple-egl-*.log; do
+	[ -r "$client_log" ] || continue
+	log_file "$client_log" "simple_egl_log:${client_log##*/}" 40
+done
+log_file /arch/mnt/weston-runtime/seatd.log seatd_log 100
+
+for client_pid in $client_pids; do
+	kill "$client_pid" 2>/dev/null
+done
+sleep 1
+for client_pid in $client_pids; do
+	kill -9 "$client_pid" 2>/dev/null
+done
+kill "$weston_pid" 2>/dev/null
+sleep 2
+kill -9 "$weston_pid" 2>/dev/null
+kill "$seatd_pid" 2>/dev/null
+sleep 1
+kill -9 "$seatd_pid" 2>/dev/null
+
+snapshot stopped
+kill "$watchdog_pid" 2>/dev/null
+log "render_probe_complete=yes"
+log "watchdog=cancelled"
+log "forcing one controlled panic to preserve the GLES diagnostic"
+echo c > /proc/sysrq-trigger 2>/dev/null
+
+while :; do
+	sleep 60
+done

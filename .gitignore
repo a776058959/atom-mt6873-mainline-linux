@@ -25,3 +25,14 @@ linux/
 local-build/
 out/
 reports/
+
+# --- never publish: local device backups / raw dumps / build outputs
+keys/
+device-backup/
+dumps/
+local-build/
+_purge/
+*.img
+*.img.gz
+*.cpio.gz
+!ci/pack/tools/vendor-atom-dtbo-overlay.dtb

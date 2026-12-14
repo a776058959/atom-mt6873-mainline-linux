@@ -1,0 +1,36 @@
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index 9a0be12..2c809d6 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -208,6 +208,19 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 	tm->tm_mon++;
+ 
+ 	mutex_lock(&rtc->lock);
++	/*
++	 * The first resume can leave RTC_BBPU_2SEC_CK_SEL set. Clear it
++	 * before re-arming so the 1 Hz alarm comparator keeps running.
++	 */
++	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_BBPU,
++				 RTC_BBPU_KEY | RTC_BBPU_2SEC_CK_SEL,
++				 RTC_BBPU_KEY);
++	if (ret < 0)
++		goto exit;
++	ret = mtk_rtc_write_trigger(rtc);
++	if (ret < 0)
++		goto exit;
++
+ 	/*
+ 	 * MT6358/MT6359 keeps RTC_PDN2_PWRON_ALARM set after an alarm wake.
+ 	 * Clear the previous alarm enable and the power-on pending bit before
+diff --git a/include/linux/mfd/mt6397/rtc.h b/include/linux/mfd/mt6397/rtc.h
+index 068ae1c..86f71f1 100644
+--- a/include/linux/mfd/mt6397/rtc.h
++++ b/include/linux/mfd/mt6397/rtc.h
+@@ -16,6 +16,7 @@
+ 
+ #define RTC_BBPU               0x0000
+ #define RTC_BBPU_CBUSY         BIT(6)
++#define RTC_BBPU_2SEC_CK_SEL   BIT(7)
+ #define RTC_BBPU_KEY            (0x43 << 8)
+ 
+ #define RTC_WRTGR_MT6358       0x003a

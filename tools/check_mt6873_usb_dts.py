@@ -57,13 +57,41 @@ EXPECTED_CLOCK_MACROS = {
         "CLK_IMP_IIC_WRAP_W_AP_I2C5_CG_RO",
         1,
     ),
+    "ATOM_MT6873_CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO": (
+        "CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO",
+        1,
+    ),
     "ATOM_MT6873_CLK_TOP_MUX_DISP": (
         "CLK_TOP_MUX_DISP",
         5,
     ),
+    "ATOM_MT6873_CLK_TOP_MUX_MFG_PLL": (
+        "CLK_TOP_MUX_MFG_PLL",
+        21,
+    ),
+    "ATOM_MT6873_CLK_TOP_MUX_MFG_REF": (
+        "CLK_TOP_MUX_MFG_REF",
+        22,
+    ),
+    "ATOM_MT6873_CLK_MFG_BG3D": (
+        "CLK_MFG_BG3D",
+        0,
+    ),
     "ATOM_MT6873_CLK_MM_DISP_MUTEX0": (
         "CLK_MM_DISP_MUTEX0",
         1,
+    ),
+    "ATOM_MT6873_CLK_MM_DISP_OVL0": (
+        "CLK_MM_DISP_OVL0",
+        3,
+    ),
+    "ATOM_MT6873_CLK_MM_DISP_RDMA0": (
+        "CLK_MM_DISP_RDMA0",
+        4,
+    ),
+    "ATOM_MT6873_CLK_MM_DISP_OVL0_2L": (
+        "CLK_MM_DISP_OVL0_2L",
+        5,
     ),
     "ATOM_MT6873_CLK_MM_SMI_INFRA": (
         "CLK_MM_SMI_INFRA",
@@ -97,10 +125,24 @@ EXPECTED_PIN_MACROS = {
     "ATOM_MT6873_PINMUX_GPIO113_GPIO": (113, 0, "GPIO113"),
     "ATOM_MT6873_PINMUX_GPIO202_SCL5": (202, 1, "SCL5"),
     "ATOM_MT6873_PINMUX_GPIO203_SDA5": (203, 1, "SDA5"),
+    "ATOM_MT6873_PINMUX_GPIO204_SCL0": (204, 1, "SCL0"),
+    "ATOM_MT6873_PINMUX_GPIO205_SDA0": (205, 1, "SDA0"),
 }
 
 EXPECTED_POWER_DOMAIN_CONN = 2
+EXPECTED_POWER_DOMAIN_MFG0 = 3
+EXPECTED_POWER_DOMAIN_MFG6 = 9
 EXPECTED_POWER_DOMAIN_DIS = 17
+EXPECTED_GPU_OPP = {
+    358000000: 562500,
+    440000000: 587500,
+    523000000: 600000,
+    605000000: 612500,
+    688000000: 625000,
+    772000000: 668750,
+    855000000: 700000,
+    902000000: 718750,
+}
 INHERITED_MT8192_POWER_DOMAINS = {
     0: "AUDIO",
     1: "CONN",
@@ -109,6 +151,7 @@ INHERITED_MT8192_POWER_DOMAINS = {
 }
 VENDOR_ENABLED_ISOLATED_LABELS = {
     "dsi0": ("dsi0-placeholder", "dsi@14010000"),
+    "i2c0": ("i2c0-placeholder", "i2c@11f00000"),
     "i2c5": ("i2c5-placeholder", "i2c@11e00000"),
     "i2c6": ("i2c6-placeholder", "i2c@11f01000"),
     "spi7": ("spi7-placeholder", "spi@1101e000"),
@@ -116,13 +159,6 @@ VENDOR_ENABLED_ISOLATED_LABELS = {
 UNSUPPORTED_INHERITED_CONSUMERS = (
     "audsys",
     "afe",
-    "mfgcfg",
-    "smi_common",
-    "larb0",
-    "larb1",
-    "ovl0",
-    "ovl_2l0",
-    "rdma0",
     "color0",
     "ccorr0",
     "aal0",
@@ -131,8 +167,6 @@ UNSUPPORTED_INHERITED_CONSUMERS = (
     "dither0",
     "ovl_2l2",
     "rdma4",
-    "iommu0",
-    "mipi_tx0",
     "imgsys",
     "larb9",
     "imgsys2",
@@ -337,7 +371,12 @@ def check_power_domains(dts, patch_root):
             'compatible = "mediatek,mt6873-power-controller"',
             "access-controllers = <&infracfg>",
             "reg = <ATOM_MT6873_POWER_DOMAIN_CONN>",
+            "reg = <ATOM_MT6873_POWER_DOMAIN_MFG0>",
+            "reg = <ATOM_MT6873_POWER_DOMAIN_MFG6>",
             "reg = <ATOM_MT6873_POWER_DOMAIN_DIS>",
+            "clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_PLL>",
+            "domain-supply = <&mt6315_7_vbuck1>",
+            "domain-supply = <&mt6359_vsram_others_ldo_reg>",
             "clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_DISP>",
             "<&mmsys ATOM_MT6873_CLK_MM_SMI_INFRA>",
             'clock-names = "disp", "disp-0", "disp-1", "disp-2", "disp-3"',
@@ -363,6 +402,13 @@ def check_power_domains(dts, patch_root):
     )
     expected_domains = [
         str(EXPECTED_POWER_DOMAIN_CONN),
+        str(EXPECTED_POWER_DOMAIN_MFG0),
+        str(EXPECTED_POWER_DOMAIN_MFG0 + 1),
+        str(EXPECTED_POWER_DOMAIN_MFG0 + 2),
+        str(EXPECTED_POWER_DOMAIN_MFG0 + 3),
+        str(EXPECTED_POWER_DOMAIN_MFG0 + 4),
+        str(EXPECTED_POWER_DOMAIN_MFG0 + 5),
+        str(EXPECTED_POWER_DOMAIN_MFG6),
         str(EXPECTED_POWER_DOMAIN_DIS),
     ]
     if domains != expected_domains:
@@ -421,6 +467,24 @@ def check_power_domains(dts, patch_root):
                 "[FATAL] 0019 缺少 MT6873 CONN 源码依据标记: " + marker
             )
 
+    mfg_patch = (
+        Path(patch_root) / "0058-pmdomain-mediatek-add-mt6873-mfg-domains-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    for marker in (
+        "[MT6873_POWER_DOMAIN_MFG0] = {",
+        "[MT6873_POWER_DOMAIN_MFG6] = {",
+        ".sta_mask = BIT(2)",
+        ".sta_mask = BIT(8)",
+        ".ctl_offs = 0x0308",
+        ".ctl_offs = 0x0320",
+        ".sram_pdn_bits = GENMASK(8, 8)",
+        ".sram_pdn_ack_bits = GENMASK(12, 12)",
+        "MTK_SCPD_DOMAIN_SUPPLY | MTK_SCPD_KEEP_DEFAULT_OFF",
+    ):
+        if marker not in mfg_patch:
+            raise SystemExit(
+                "[FATAL] 0058 缺少 MT6873 MFG 源码依据标记: " + marker
+            )
 
     local_macro = re.search(
         r"^#define\s+ATOM_MT6873_POWER_DOMAIN_DIS\s+([0-9]+)\s*$",
@@ -483,6 +547,20 @@ def check_display_clock_provider(dts, patch_root):
         mmsys,
         (
             'compatible = "mediatek,mt6873-mmsys", "syscon"',
+            'status = "okay"',
+        ),
+    )
+
+    mfgcfg = extract_braced_body(
+        clean,
+        r"^\s*&mfgcfg\s*\{",
+        "MT6873 MFG clock provider 覆盖节点",
+    )
+    require_tokens(
+        "MFG clock provider",
+        mfgcfg,
+        (
+            'compatible = "mediatek,mt6873-mfgcfg"',
             'status = "okay"',
         ),
     )
@@ -649,8 +727,10 @@ def check_mt6873_mipi_tx(patch_root):
         "+#define MIPITX_VOLTAGE_SEL",
         "+#define MIPITX_PLL_CON4",
         "+static u32 mtk_mipi_tx_get_pcw",
-        "+static int mtk_mipi_tx_pll_enable",
-        "+static void mtk_mipi_tx_pll_disable",
+        "+static int mtk_mipi_tx_pll_prepare",
+        "+static void mtk_mipi_tx_pll_unprepare",
+        "+	.prepare = mtk_mipi_tx_pll_prepare",
+        "+	.unprepare = mtk_mipi_tx_pll_unprepare",
         "+const struct mtk_mipitx_data mt6873_mipitx_data",
         '+	{ .compatible = "mediatek,mt6873-mipi-tx"',
         "+phy-mtk-mipi-dsi-drv-y",
@@ -677,7 +757,7 @@ def check_display_probe_dts(dts, patch_root):
             'compatible = "mediatek,mt6873-mipi-tx"',
             "clocks = <&clk26m>",
             'clock-output-names = "mipi_tx0_pll"',
-            'status = "disabled"',
+            'status = "okay"',
         ),
     )
 
@@ -699,15 +779,28 @@ def check_display_probe_dts(dts, patch_root):
             'clock-names = "engine", "digital", "hs"',
             "power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>",
             'phy-names = "dphy"',
-            'status = "disabled"',
+            'status = "okay"',
+        ),
+    )
+    panel = extract_braced_body(
+        dsi,
+        r"^\s*panel@0\s*\{",
+        "S6E8FC01 panel child",
+    )
+    require_tokens(
+        "S6E8FC01 panel child",
+        panel,
+        (
             'compatible = "samsung,s6e8fc01"',
             "power-supply = <&mt6359_vibr_ldo_reg>",
             "enable-gpios = <&pio 29 GPIO_ACTIVE_HIGH>",
             "reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>",
+            'status = "okay"',
             "remote-endpoint = <&dsi_out>",
-            "remote-endpoint = <&panel_in>",
         ),
     )
+    if "remote-endpoint = <&panel_in>" not in dsi:
+        raise SystemExit("[FATAL] DSI output 未连接到 S6E8FC01 panel")
     if re.search(r"\bresets\s*=", dsi):
         raise SystemExit(
             "[FATAL] DSI probe topology 不得猜测 MMSYS reset 映射"
@@ -738,6 +831,24 @@ def check_display_probe_dts(dts, patch_root):
                 '+	{ .compatible = "samsung,s6e8fc01" }',
                 "+	dsi->hs_rate = 1098000000;",
                 "+		usleep_range(10000, 11000);",
+            ),
+        ),
+        "OVL start": (
+            "0040-drm-mediatek-add-mt6873-ovl-start-v6.18.patch",
+            (
+                "+#define OVL_FORCE_RELAY_MODE",
+                "+#define OVL_GCLAST_EN",
+                "+#define OVL_OUTPUT_CLAMP",
+                "+	.mt6873_quirks = true,",
+                '+	{ .compatible = "mediatek,mt6873-disp-ovl",',
+                '+	{ .compatible = "mediatek,mt6873-disp-ovl-2l",',
+            ),
+        ),
+        "RDMA data": (
+            "0041-drm-mediatek-add-mt6873-rdma-data-v6.18.patch",
+            (
+                "+	.fifo_size = SZ_1K * 3 + SZ_32K,",
+                '+	{ .compatible = "mediatek,mt6873-disp-rdma",',
             ),
         ),
     }
@@ -803,6 +914,35 @@ def check_mutex_consumer(dts, patch_root):
                 "[FATAL] 0023 missing MT6873 mutex source marker: " + marker
             )
 
+    mapping_patch = (
+        Path(patch_root)
+        / "0038-drm-mediatek-map-mt6873-disp-mutex-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    mapping_pattern = re.compile(
+        r'^\+\s*\{ \.compatible = "mediatek,mt6873-disp-mutex",\s*$'
+        r"\r?\n"
+        r"^\+\s*\.data = \(void \*\)MTK_DISP_MUTEX \},$",
+        flags=re.M,
+    )
+    if not mapping_pattern.search(mapping_patch):
+        raise SystemExit(
+            "[FATAL] 0038 missing MT6873 DRM mutex component mapping"
+        )
+
+    dsi_mapping_patch = (
+        Path(patch_root)
+        / "0039-soc-mediatek-add-mt6873-dsi-mutex-bit-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    dsi_mapping_markers = (
+        "+#define MT6873_MUTEX_MOD_DISP_DSI0\t\t12",
+        "+	[DDP_COMPONENT_DSI0] = MT6873_MUTEX_MOD_DISP_DSI0,",
+    )
+    for marker in dsi_mapping_markers:
+        if marker not in dsi_mapping_patch:
+            raise SystemExit(
+                "[FATAL] 0039 missing MT6873 DSI0 mutex module bit"
+            )
+
     power_patch = (
         Path(patch_root)
         / "0024-pmdomain-mediatek-log-power-on-failures-v6.18.patch"
@@ -818,6 +958,355 @@ def check_mutex_consumer(dts, patch_root):
             raise SystemExit(
                 "[FATAL] 0024 missing power-stage diagnostic: " + marker
             )
+
+
+def check_smi_providers(dts, patch_root):
+    clean = strip_comments(dts)
+
+    smi_common = extract_braced_body(
+        clean,
+        r"^\s*&smi_common\s*\{",
+        "MT6873 SMI common provider",
+    )
+    require_tokens(
+        "MT6873 SMI common",
+        smi_common,
+        (
+            'compatible = "mediatek,mt6873-smi-common"',
+            "<&mmsys ATOM_MT6873_CLK_MM_SMI_COMMON>",
+            "<&mmsys ATOM_MT6873_CLK_MM_SMI_INFRA>",
+            "<&mmsys ATOM_MT6873_CLK_MM_SMI_GALS>",
+            'clock-names = "apb", "smi", "gals0", "gals1"',
+            "power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>",
+            'status = "okay"',
+        ),
+    )
+    if smi_common.count("ATOM_MT6873_CLK_MM_SMI_GALS") != 2:
+        raise SystemExit(
+            "[FATAL] MT6873 SMI common must feed both gals0 and gals1"
+        )
+
+    for larb_id in (0, 1):
+        larb = extract_braced_body(
+            clean,
+            r"^\s*&larb{}\s*\{{".format(larb_id),
+            "MT6873 LARB{} provider".format(larb_id),
+        )
+        require_tokens(
+            "MT6873 LARB{}".format(larb_id),
+            larb,
+            (
+                'compatible = "mediatek,mt6873-smi-larb"',
+                "clocks = <&clk26m>, <&clk26m>",
+                'clock-names = "apb", "smi"',
+                "power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>",
+                'status = "okay"',
+            ),
+        )
+
+    iommu = extract_braced_body(
+        clean,
+        r"^\s*&iommu0\s*\{",
+        "MT6873 main IOMMU provider",
+    )
+    require_tokens(
+        "MT6873 main IOMMU",
+        iommu,
+        (
+            'compatible = "mediatek,mt6873-m4u"',
+            "reg = <0 0x1401d000 0 0x1000>",
+            "interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL_HIGH 0>",
+            "clocks = <&mmsys ATOM_MT6873_CLK_MM_SMI_IOMMU>",
+            'clock-names = "bclk"',
+            "power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>",
+            "mediatek,larbs = <&larb0>, <&larb1>",
+            "#iommu-cells = <1>",
+            'status = "okay"',
+        ),
+    )
+
+    binding = (
+        Path(patch_root)
+        / "0032-dt-bindings-memory-mediatek-add-mt6873-smi-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    for marker in (
+        "+          - mediatek,mt6873-smi-common",
+        "+          - mediatek,mt6873-smi-larb",
+        "+            - mediatek,mt6873-smi-common",
+        "+              - mediatek,mt6873-smi-larb",
+    ):
+        if marker not in binding:
+            raise SystemExit(
+                "[FATAL] 0032 missing MT6873 SMI binding marker: " + marker
+            )
+
+    driver = (
+        Path(patch_root)
+        / "0033-memory-mediatek-add-mt6873-smi-provider-data-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    for marker in (
+        "+static const u8 mtk_smi_larb_mt6873_ostd",
+        "+	[0] = {0x2, 0x2, 0x28, 0xa, 0xc, 0x28},",
+        "+	[1] = {0x2, 0x2, 0x18, 0x18, 0x18, 0xa, 0xc, 0x28},",
+        "+	.flags_general",
+        "+				      MTK_SMI_FLAG_SW_FLAG,",
+        "+static const struct mtk_smi_reg_pair mtk_smi_common_mt6873_init",
+        "+	{SMI_FIFO_TH1, 0x90a090a},",
+        "+	.bus_sel  = F_MMU1_LARB(1) | F_MMU1_LARB(2) | F_MMU1_LARB(5) |",
+        '+	{.compatible = "mediatek,mt6873-smi-larb",',
+        '+	{.compatible = "mediatek,mt6873-smi-common",',
+    ):
+        if marker not in driver:
+            raise SystemExit(
+                "[FATAL] 0033 missing MT6873 SMI driver marker: " + marker
+            )
+
+    iommu_binding = (
+        Path(patch_root)
+        / "0034-dt-bindings-iommu-add-mt6873-main-iommu-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    for marker in (
+        "+          - mediatek,mt6873-m4u",
+        "+              - mediatek,mt6873-m4u",
+        "+            - mediatek,mt6873-m4u",
+    ):
+        if marker not in iommu_binding:
+            raise SystemExit(
+                "[FATAL] 0034 missing MT6873 IOMMU binding marker: " + marker
+            )
+
+    iommu_driver = (
+        Path(patch_root)
+        / "0035-iommu-mediatek-add-mt6873-main-iommu-data-v6.18.patch"
+    ).read_text(encoding="utf-8")
+    for marker in (
+        "+static const struct mtk_iommu_plat_data mt6873_data",
+        "+	.m4u_plat     = M4U_MT8192,",
+        "+	.banks_num    = 1,",
+        "+	.larbid_remap    = {{0}, {1}, {4, 5}, {7}, {2}, {9, 11, 19, 20},",
+        '+	{ .compatible = "mediatek,mt6873-m4u", .data = &mt6873_data},',
+    ):
+        if marker not in iommu_driver:
+            raise SystemExit(
+                "[FATAL] 0035 missing MT6873 IOMMU driver marker: " + marker
+            )
+    if (
+        "+			WR_THROT_EN | IOVA_34_EN | SHARE_PGTABLE |"
+        in iommu_driver
+    ):
+        raise SystemExit(
+            "[FATAL] single-IOMMU MT6873 data must not enable SHARE_PGTABLE "
+            "without hw_list"
+        )
+
+
+def check_display_pipeline_providers(dts, base, patch_root):
+    clean = strip_comments(dts)
+
+    mipi_tx = extract_braced_body(
+        clean,
+        r"^\s*&mipi_tx0\s*\{",
+        "MT6873 MIPI TX provider",
+    )
+    require_tokens(
+        "MT6873 MIPI TX provider",
+        mipi_tx,
+        ('status = "okay"',),
+    )
+
+    for label, expected_compatible in (
+        ("ovl0", "mediatek,mt6873-disp-ovl"),
+        ("ovl_2l0", "mediatek,mt6873-disp-ovl-2l"),
+        ("rdma0", "mediatek,mt6873-disp-rdma"),
+    ):
+        body = extract_braced_body(
+            clean,
+            r"^\s*&{}\s*\{{".format(re.escape(label)),
+            "MT6873 {} provider".format(label),
+        )
+        normalized = re.sub(r"\s+", " ", body)
+        require_tokens(
+            "MT6873 {} provider".format(label),
+            normalized,
+            (
+                'compatible = "{}"'.format(expected_compatible),
+                'power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>',
+                'status = "okay"',
+            ),
+        )
+        if label == "ovl0":
+            clock = "ATOM_MT6873_CLK_MM_DISP_OVL0"
+            fallback = "mediatek,mt8192-disp-ovl"
+        elif label == "ovl_2l0":
+            clock = "ATOM_MT6873_CLK_MM_DISP_OVL0_2L"
+            fallback = "mediatek,mt8192-disp-ovl-2l"
+        else:
+            clock = "ATOM_MT6873_CLK_MM_DISP_RDMA0"
+            fallback = "mediatek,mt8183-disp-rdma"
+        require_tokens(
+            "MT6873 {} provider".format(label),
+            normalized,
+            (
+                '"{}"'.format(fallback),
+                "clocks = <&mmsys {}>".format(clock),
+            ),
+        )
+        if label == "rdma0":
+            require_tokens(
+                "MT6873 RDMA FIFO",
+                normalized,
+                ("mediatek,rdma-fifo-size = <35840>",),
+            )
+
+    for label in ("ovl0", "rdma0"):
+        body = extract_braced_body(
+            clean,
+            r"^\s*&{}\s*\{{".format(re.escape(label)),
+            "MT6873 {} graph stub".format(label),
+        )
+        ports = extract_braced_body(
+            body,
+            r"^\s*ports\s*\{",
+            "MT6873 {} graph ports".format(label),
+        )
+        require_tokens(
+            "MT6873 {} graph ports".format(label),
+            ports,
+            (
+                "#address-cells = <1>",
+                "#size-cells = <0>",
+                "port@0",
+                "port@1",
+            ),
+        )
+        if "endpoint" in ports or "remote-endpoint" in ports:
+            raise SystemExit(
+                "[FATAL] Stage C2a {} graph must remain an empty binding "
+                "stub".format(label)
+            )
+
+    base_tokens = (
+        "reg = <0 0x14005000 0 0x1000>",
+        "GIC_SPI 254 IRQ_TYPE_LEVEL_HIGH",
+        "M4U_PORT_L0_OVL_RDMA0",
+        "M4U_PORT_L0_OVL_RDMA0_HDR",
+        "reg = <0 0x14006000 0 0x1000>",
+        "GIC_SPI 255 IRQ_TYPE_LEVEL_HIGH",
+        "M4U_PORT_L1_OVL_2L_RDMA0",
+        "M4U_PORT_L1_OVL_2L_RDMA0_HDR",
+        "reg = <0 0x14007000 0 0x1000>",
+        "GIC_SPI 256 IRQ_TYPE_LEVEL_HIGH",
+        "M4U_PORT_L0_DISP_RDMA0",
+        "mediatek,rdma-fifo-size = <5120>",
+        "mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x5000 0x1000>",
+        "mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x6000 0x1000>",
+        "mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x7000 0x1000>",
+    )
+    require_tokens("MT8192 display resource reference", base, base_tokens)
+
+    binding_patch = (
+        Path(patch_root)
+        / (
+            "0036-dt-bindings-drm-mediatek-add-mt6873-display-"
+            "fallbacks-v6.18.patch"
+        )
+    ).read_text(encoding="utf-8")
+    for marker in (
+        "+          - const: mediatek,mt6873-disp-ovl",
+        "+          - const: mediatek,mt8192-disp-ovl",
+        "+          - const: mediatek,mt6873-disp-ovl-2l",
+        "+          - const: mediatek,mt8192-disp-ovl-2l",
+        "+          - const: mediatek,mt6873-disp-rdma",
+        "+          - const: mediatek,mt8183-disp-rdma",
+    ):
+        if marker not in binding_patch:
+            raise SystemExit(
+                "[FATAL] 0036 missing MT6873 display fallback marker: "
+                + marker
+            )
+
+
+def check_s6e8fc01_backlight(patch_root):
+    patch = (
+        Path(patch_root)
+        / "0050-drm-panel-s6e8fc01-add-dcs-backlight-v6.18.patch"
+    ).read_text(encoding="utf-8")
+
+    for marker in (
+        "+#include <linux/backlight.h>",
+        "+#define S6E8FC01_DEFAULT_BRIGHTNESS\t1023",
+        "+#define S6E8FC01_MAX_BRIGHTNESS\t2047",
+        "+static const struct backlight_ops s6e8fc01_backlight_ops",
+        "+	.update_status = s6e8fc01_backlight_update_status,",
+        "+\treturn s6e8fc01_write_brightness(ctx, backlight_get_brightness(bl));",
+        "+	ctx->backlight = devm_backlight_device_register(dev, dev_name(dev), dev,",
+        "+	depends on BACKLIGHT_CLASS_DEVICE",
+    ):
+        if marker not in patch:
+            raise SystemExit(
+                "[FATAL] 0050 missing S6E8FC01 DCS backlight marker: "
+                + marker
+            )
+
+    for forbidden in ("root,backlight", "display,backlight", "of_find_backlight_by_node"):
+        if forbidden in patch:
+            raise SystemExit(
+                "[FATAL] 0050 must not invent an external backlight phandle: "
+                + forbidden
+            )
+
+
+def check_drm_component_master(patch_root):
+    patch_path = (
+        Path(patch_root)
+        / "0037-drm-mediatek-add-mt6873-direct-display-path-v6.18.patch"
+    )
+    patch = patch_path.read_text(encoding="utf-8")
+    for marker in (
+        "+static const unsigned int mt6873_mtk_ddp_main[] = {",
+        "+\tDDP_COMPONENT_OVL0,",
+        "+\tDDP_COMPONENT_RDMA0,",
+        "+\tDDP_COMPONENT_DSI0,",
+        "+static const struct mtk_mmsys_driver_data "
+        "mt6873_mmsys_driver_data = {",
+        "+\t.main_path = mt6873_mtk_ddp_main,",
+        "+\t.main_len = ARRAY_SIZE(mt6873_mtk_ddp_main),",
+        "+\t.mmsys_dev_num = 1,",
+        "+\t{ .compatible = \"mediatek,mt6873-mmsys\",",
+        "+\t  .data = &mt6873_mmsys_driver_data},",
+        "+#define MT6873_DISP_MMSYS_OVL_CON",
+        "+#define MT6873_DISP_OVL0_GO_TO_RDMA0",
+        "+\t\tMT6873_DISP_MMSYS_OVL_CON, GENMASK(1, 0),",
+        "+\t\tMT6873_DISP_OVL0_GO_TO_RDMA0",
+    ):
+        if marker not in patch:
+            raise SystemExit(
+                "[FATAL] 0037 missing MT6873 DRM master marker: " + marker
+            )
+
+    path_match = re.search(
+        r"\+static const unsigned int mt6873_mtk_ddp_main\[\] = "
+        r"\{(?P<body>.*?)\n\+};",
+        patch,
+        flags=re.S,
+    )
+    if not path_match:
+        raise SystemExit("[FATAL] 0037 MT6873 DRM path is malformed")
+    added_path = path_match.group("body")
+    allowed = {
+        "DDP_COMPONENT_OVL0",
+        "DDP_COMPONENT_RDMA0",
+        "DDP_COMPONENT_DSI0",
+    }
+    found = set(
+        re.findall(r"DDP_COMPONENT_[A-Z0-9_]+", added_path)
+    )
+    if found != allowed:
+        raise SystemExit(
+            "[FATAL] 0037 direct MT6873 path changed: {}".format(
+                sorted(found)
+            )
+        )
 
 
 def check_unsupported_inherited_consumers(dts):
@@ -1020,6 +1509,39 @@ def check_i2c5_mt6360(dts, patch_root):
             "#interrupt-cells = <1>",
         ),
     )
+    regulators = extract_braced_body(
+        mt6360,
+        r"\bregulator\s*\{",
+        "MT6360 regulator container",
+    )
+    if re.search(r"\bregulators\s*\{", mt6360):
+        raise SystemExit(
+            "[FATAL] MT6360 regulator 容器必须使用驱动实际查找的 "
+            "单数名 regulator"
+        )
+    require_tokens(
+        "MT6360 regulators",
+        regulators,
+        (
+            'compatible = "mediatek,mt6360-regulator"',
+        ),
+    )
+    ldo2 = extract_braced_body(
+        regulators,
+        r"\bldo2\s*\{",
+        "MT6360 VTP LDO2",
+    )
+    require_tokens(
+        "MT6360 VTP",
+        ldo2,
+        (
+            'regulator-name = "vtp"',
+            "regulator-min-microvolt = <3300000>",
+            "regulator-max-microvolt = <3300000>",
+            "regulator-always-on",
+            "regulator-boot-on",
+        ),
+    )
 
     charger = extract_braced_body(
         mt6360,
@@ -1099,6 +1621,233 @@ def check_i2c5_mt6360(dts, patch_root):
             raise SystemExit(
                 "[FATAL] 0013 缺少 MT6873 I2C5 时钟链源码依据: " + marker
             )
+
+
+def check_i2c0_bus(dts, patch_root):
+    clean = strip_comments(dts)
+
+    if re.search(
+        r"\bi2c0\s*:\s*i2c@11f00000\s*\{",
+        clean,
+    ):
+        raise SystemExit(
+            "[FATAL] 正式 I2C0 不得保留 i2c0 fixup 标签；"
+            "该标签必须指向 disabled 隔离占位节点"
+        )
+
+    imp = extract_braced_body(
+        clean,
+        r"&imp_iic_wrap_n\s*\{",
+        "MT6873 IMP_IIC_WRAP_N provider 覆盖",
+    )
+    require_tokens(
+        "IMP_IIC_WRAP_N",
+        imp,
+        (
+            'compatible = "mediatek,mt6873-imp_iic_wrap_n"',
+            'status = "okay"',
+        ),
+    )
+
+    pins = extract_braced_body(
+        clean,
+        r"\batom_i2c0_pins:\s*mainline-i2c0-pins\s*\{",
+        "GPIO204/205 I2C0 pinmux",
+    )
+    require_tokens(
+        "I2C0 pinmux",
+        pins,
+        (
+            "ATOM_MT6873_PINMUX_GPIO204_SCL0",
+            "ATOM_MT6873_PINMUX_GPIO205_SDA0",
+        ),
+    )
+
+    i2c0 = extract_braced_body(
+        clean,
+        r"(?<![A-Za-z0-9_-])i2c@11f00000\s*\{",
+        "MT6873 I2C0 节点",
+    )
+    require_tokens(
+        "I2C0",
+        i2c0,
+        (
+            'compatible = "mediatek,mt6873-i2c"',
+            '"mediatek,mt8192-i2c"',
+            "reg = <0 0x11f00000 0 0x1000>",
+            "<0 0x10217080 0 0x80>",
+            "GIC_SPI 112 IRQ_TYPE_LEVEL_HIGH 0",
+            "ATOM_MT6873_CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO",
+            "ATOM_MT6873_CLK_INFRA_AO_AP_DMA_CG",
+            'clock-names = "main", "dma"',
+            "clock-div = <3>",
+            "clock-frequency = <400000>",
+            "pinctrl-0 = <&atom_i2c0_pins>",
+            "#address-cells = <1>",
+            "#size-cells = <0>",
+            'status = "okay"',
+        ),
+    )
+    for forbidden in ("focaltech@", "gt9886@"):
+        if forbidden in i2c0:
+            raise SystemExit(
+                "[FATAL] I2C0 总线探测阶段不得提前加入触摸客户端: "
+                + forbidden
+            )
+
+    clock_patch = read_text(
+        Path(patch_root)
+        / "0051-clk-mediatek-add-mt6873-i2c0-clock-v6.18.patch"
+    )
+    for marker in (
+        "mediatek,mt6873-imp_iic_wrap_n",
+        "CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO",
+        "imp_iic_wrap_n_ap_i2c0_cg_ro",
+        ".sta_ofs = 0xe00",
+        "CLK_OPS_PARENT_ENABLE",
+    ):
+        if marker not in clock_patch:
+            raise SystemExit(
+                "[FATAL] 0051 缺少 MT6873 I2C0 时钟链源码依据: " + marker
+            )
+
+
+def check_mt6873_rdma_schema(patch_root):
+    patch = read_text(
+        Path(patch_root)
+        / "0052-dt-bindings-drm-allow-mt6873-rdma-fifo-v6.18.patch"
+    )
+    require_tokens(
+        "MT6873 RDMA schema",
+        patch,
+        (
+            "mediatek,rdma-fifo-size of mt6873-rdma0 is 35K",
+            "enum: [35840, 8192, 5120, 2048]",
+        ),
+    )
+
+
+def check_spmi_mt6315(dts):
+    spmi = extract_braced_body(dts, r"^\s*&spmi\s*\{", "MT6873 SPMI 覆盖节点")
+    require_tokens(
+        "SPMI/MT6315",
+        spmi,
+        (
+            "ATOM_MT6873_CLK_INFRA_AO_PMIC_CG_AP",
+            "ATOM_MT6873_CLK_INFRA_AO_PMIC_CG_TMR",
+            "ATOM_MT6873_CLK_TOP_MUX_SPMI_MST",
+            "assigned-clock-parents = <&clk26m>",
+            "#address-cells = <2>",
+            "#size-cells = <0>",
+            'compatible = "mediatek,mt6315-regulator"',
+            "reg = <0x7 SPMI_USID>",
+            'regulator-name = "Vgpu"',
+            "regulator-min-microvolt = <300000>",
+            "regulator-max-microvolt = <1193750>",
+            "regulator-enable-ramp-delay = <256>",
+        ),
+    )
+    require_tokens(
+        "MT6359 VSRAM GPU",
+        dts,
+        (
+            "mt6359_vsram_others_ldo_reg: ldo_vsram_others",
+            'regulator-name = "vsram_others"',
+            "regulator-min-microvolt = <500000>",
+            "regulator-max-microvolt = <1293750>",
+        ),
+    )
+    if "regulator-boot-on" in spmi or "regulator-always-on" in spmi:
+        raise SystemExit("[FATAL] VGPU regulator 在 probe 阶段不应自动使能")
+
+
+def check_gpu_consumer(dts, patch_root):
+    gpu = extract_braced_body(dts, r"^\s*&gpu\s*\{", "MT6875 GPU 覆盖节点")
+    require_tokens(
+        "MT6875 GPU probe topology",
+        gpu,
+        (
+            'compatible = "mediatek,mt6875-mali", "arm,mali-valhall-jm"',
+            "clocks = <&mfgcfg ATOM_MT6873_CLK_MFG_BG3D>",
+            "power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_MFG2>",
+            "<&spm ATOM_MT6873_POWER_DOMAIN_MFG3>",
+            "<&spm ATOM_MT6873_POWER_DOMAIN_MFG4>",
+            "<&spm ATOM_MT6873_POWER_DOMAIN_MFG5>",
+            "<&spm ATOM_MT6873_POWER_DOMAIN_MFG6>",
+            'power-domain-names = "core0", "core1", "core2", "core3", "core4"',
+            "mali-supply = <&mt6315_7_vbuck1>",
+            "operating-points-v2 = <&atom_gpu_opp_table>",
+            'status = "okay"',
+        ),
+    )
+    require_tokens(
+        "MT6875 GPU multi-OPP bridge",
+        dts,
+        (
+            "atom_gpu_opp_table: opp-table-gpu",
+            'compatible = "operating-points-v2"',
+        ),
+    )
+    opp_table = extract_braced_body(
+        dts,
+        r"atom_gpu_opp_table:\s*opp-table-gpu\s*\{",
+        "MT6875 GPU OPP table",
+    )
+    found_opp = {}
+    for match in re.finditer(r"opp-(\d+)\s*\{(.*?)\}", opp_table, flags=re.S):
+        node_name = int(match.group(1))
+        body = match.group(2)
+        hz_match = re.search(r"opp-hz\s*=\s*/bits/\s*64\s*<(\d+)>", body)
+        uv_match = re.search(r"opp-microvolt\s*=\s*<(\d+)>", body)
+        if not hz_match or not uv_match:
+            raise SystemExit(
+                "[FATAL] GPU OPP {} 缺少 opp-hz 或 opp-microvolt".format(
+                    node_name
+                )
+            )
+        hz = int(hz_match.group(1))
+        uv = int(uv_match.group(1))
+        if hz != node_name:
+            raise SystemExit(
+                "[FATAL] GPU OPP 节点名与 opp-hz 不一致: {} != {}".format(
+                    node_name, hz
+                )
+            )
+        if hz in found_opp:
+            raise SystemExit("[FATAL] GPU OPP 重复频率: {}".format(hz))
+        found_opp[hz] = uv
+    if found_opp != EXPECTED_GPU_OPP:
+        raise SystemExit(
+            "[FATAL] MT6875T GPU OPP 电压表不匹配: actual={} expected={}".format(
+                found_opp, EXPECTED_GPU_OPP
+            )
+        )
+
+    binding = read_text(
+        Path(patch_root) / "0059-dt-bindings-gpu-add-mt6875-mali-v6.18.patch"
+    )
+    require_tokens(
+        "MT6875 Mali binding",
+        binding,
+        (
+            "+              - mediatek,mt6875-mali",
+            "const: arm,mali-valhall-jm",
+        ),
+    )
+
+    panfrost = read_text(
+        Path(patch_root) / "0060-drm-panfrost-add-mt6875-data-v6.18.patch"
+    )
+    require_tokens(
+        "MT6875 Panfrost data",
+        panfrost,
+        (
+            "+static const struct panfrost_compatible mediatek_mt6875_data",
+            "+	.num_pm_domains = 5",
+            "+	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF)",
+            '+	{ .compatible = "mediatek,mt6875-mali"',
+        ),
+    )
 
 
 def check_topology(dts):
@@ -1207,6 +1956,8 @@ def check_topology(dts):
         dts,
         (
             'compatible = "mediatek,mt6873-topckgen", "syscon"',
+            "assigned-clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_REF>",
+            "assigned-clock-parents = <&clk26m>",
             'compatible = "mediatek,mt6873-infracfg_ao", "syscon"',
             '/delete-property/ #reset-cells',
             'compatible = "mediatek,mt6873-apmixedsys", "syscon"',
@@ -1223,6 +1974,27 @@ def check_topology(dts):
             'mt6359_vusb: ldo_vusb',
         ),
     )
+    mfgcfg = extract_braced_body(clean, r"&mfgcfg\s*\{", "mfgcfg")
+    require_tokens(
+        "MFG reference clock parking",
+        mfgcfg,
+        (
+            "clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_PLL>",
+            "assigned-clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_REF>",
+            "assigned-clock-parents = <&clk26m>",
+        ),
+    )
+    topckgen = extract_braced_body(clean, r"&topckgen\s*\{", "topckgen")
+    require_tokens(
+        "topckgen MFG reference parent",
+        topckgen,
+        ("clocks = <&clk26m>",),
+    )
+    if "assigned-clocks" in topckgen:
+        raise SystemExit(
+            "[FATAL] topckgen 自身不能承载 assigned-clocks: "
+            "clk-conf.c 会跳过自引用 provider"
+        )
     require_tokens(
         "UFS",
         dts,
@@ -1354,13 +2126,21 @@ def main():
     check_mt6873_mipi_tx(args.patch_root)
     check_display_probe_dts(dts, args.patch_root)
     check_mutex_consumer(dts, args.patch_root)
+    check_smi_providers(dts, args.patch_root)
+    check_display_pipeline_providers(dts, base, args.patch_root)
+    check_s6e8fc01_backlight(args.patch_root)
+    check_drm_component_master(args.patch_root)
     check_unsupported_inherited_consumers(dts)
     check_vendor_dtbo_symbols(dts, base)
     check_i2c5_mt6360(dts, args.patch_root)
+    check_i2c0_bus(dts, args.patch_root)
+    check_mt6873_rdma_schema(args.patch_root)
+    check_spmi_mt6315(dts)
+    check_gpu_consumer(dts, args.patch_root)
     check_topology(dts)
     print(
-        "[ok] MT6873 formal DTS USB/UFS/I2C5/MT6360 topology and "
-        "evidence checks passed"
+        "[ok] MT6873 formal DTS USB/UFS/I2C0/I2C5/SMI/IOMMU/OVL/RDMA/DRM/backlight "
+        "topology and evidence checks passed"
     )
 
 

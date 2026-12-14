@@ -1,0 +1,52 @@
+diff --git a/drivers/clk/mediatek/clk-mt6873.c b/drivers/clk/mediatek/clk-mt6873.c
+index 3f90cfa..2956f69 100644
+--- a/drivers/clk/mediatek/clk-mt6873.c
++++ b/drivers/clk/mediatek/clk-mt6873.c
+@@ -9,6 +9,7 @@
+  *
+  *   univpll_d6_d8 -> uart_sel -> uart0/1 gate
+  *   clk26m -> f26m_sel -> pmic_tmr/pmic_ap gates
++ *   ulposc/26M factors -> spmi_mst_sel -> SPMI PMIF
+  *   PLL factors -> ufs_sel -> UFS/UNIPRO gates
+  *   PLL factors -> aes_ufsfde_sel -> UFS FDE gate
+  *   mainpll -> mainpll_d5_d4 -> spi_sel -> SPI0..7 gates
+@@ -64,7 +65,12 @@ static const struct mtk_fixed_factor top_divs[] = {
+ 	FACTOR(CLK_TOP_MMPLL_D7, "mmpll_d7", "mmpll", 1, 7),
+ 	FACTOR(CLK_TOP_MSDCPLL_D2, "msdcpll_d2", "msdcpll", 1, 2),
+ 	FACTOR(CLK_TOP_MSDCPLL_D4, "msdcpll_d4", "msdcpll", 1, 4),
++	FACTOR(CLK_TOP_F26M_CK_D2, "csw_f26m_ck_d2", "clk26m", 1, 2),
+ 	FACTOR(CLK_TOP_OSC_D4, "osc_d4", "ulposc", 1, 4),
++	FACTOR(CLK_TOP_OSC_D8, "osc_d8", "ulposc", 1, 8),
++	FACTOR(CLK_TOP_OSC_D10, "osc_d10", "ulposc", 1, 10),
++	FACTOR(CLK_TOP_OSC_D16, "osc_d16", "ulposc", 1, 16),
++	FACTOR(CLK_TOP_OSC_D20, "osc_d20", "ulposc", 1, 20),
+ };
+ 
+ static const char * const axi_parents[] = {
+@@ -135,6 +141,16 @@ static const char * const disp_parents[] = {
+ 	"mmpll_d5_d2",
+ };
+ 
++static const char * const spmi_mst_parents[] = {
++	"clk26m",
++	"csw_f26m_ck_d2",
++	"osc_d8",
++	"osc_d10",
++	"osc_d16",
++	"osc_d20",
++	"clkrtc",
++};
++
+ static const struct mtk_mux top_muxes[] = {
+ 	MUX_CLR_SET_UPD(CLK_TOP_MUX_AXI, "axi_sel", axi_parents,
+ 			0x10, 0x14, 0x18, 0, 3, -1, -1),
+@@ -157,6 +173,9 @@ static const struct mtk_mux top_muxes[] = {
+ 			0x004, 19),
+ 	MUX_CLR_SET_UPD(CLK_TOP_MUX_UFS, "ufs_sel", ufs_parents,
+ 			0xd0, 0xd4, 0xd8, 24, 3, 0x004, 20),
++	MUX_CLR_SET_UPD(CLK_TOP_MUX_SPMI_MST, "spmi_mst_sel",
++			spmi_mst_parents, 0x100, 0x104, 0x108, 8, 3,
++			0x008, 30),
+ };
+ 
+ static const struct mtk_gate_regs infra_ao_cg_regs = {

@@ -1,0 +1,107 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mkdir -p /sys/kernel/debug
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "ATOM-GPU-RUNTIME-V93: $*" > "$KMSG"
+}
+
+value()
+{
+	cat "$1" 2>/dev/null || echo unavailable
+}
+
+GPU=/sys/bus/platform/devices/13000000.gpu
+
+capture()
+{
+	phase=$1
+
+	log "phase=$phase"
+	log "power_control=$(value "$GPU/power/control")"
+	log "runtime_status=$(value "$GPU/power/runtime_status")"
+	log "runtime_usage=$(value "$GPU/power/runtime_usage")"
+	log "autosuspend_delay_ms=$(value "$GPU/power/autosuspend_delay_ms")"
+
+	for regulator in /sys/class/regulator/regulator.*; do
+		[ -r "$regulator/name" ] || continue
+		name=$(cat "$regulator/name")
+		case "$name" in
+			Vgpu|vsram_others)
+				log "regulator=$name state=$(value "$regulator/state") microvolts=$(value "$regulator/microvolts") num_users=$(value "$regulator/num_users")"
+				;;
+		esac
+	done
+
+	summary=/sys/kernel/debug/clk/clk_summary
+	if [ -r "$summary" ]; then
+		grep -E 'mfgpll_ck|mfg_pll_sel|mfg_bg3d' "$summary" 2>/dev/null |
+			while IFS= read -r line; do
+				log "clock=$line"
+			done
+	fi
+
+	genpd=/sys/kernel/debug/pm_genpd/pm_genpd_summary
+	if [ -r "$genpd" ]; then
+		grep -E 'mfg[0-6]|13000000.gpu' "$genpd" 2>/dev/null |
+			head -n 80 |
+			while IFS= read -r line; do
+				log "genpd=$line"
+			done
+	fi
+}
+
+log "marker=ATOM-GPU-RUNTIME-V93"
+log "kernel=$(head -n 1 /proc/version)"
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 75
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+# Panfrost autosuspends 50 ms after probe. Let that state settle first.
+sleep 10
+capture baseline_auto
+
+if [ -e "$GPU/power/control" ]; then
+	echo on > "$GPU/power/control" 2>/dev/null
+	log "forced_on_rc=$?"
+	sleep 2
+	capture forced_on
+
+	echo auto > "$GPU/power/control" 2>/dev/null
+	log "restored_auto_rc=$?"
+	sleep 2
+	capture auto_after
+else
+	log "gpu_power_control=missing"
+fi
+
+log "runtime_probe_complete=yes"
+kill "$watchdog_pid" 2>/dev/null
+log "watchdog=cancelled"
+log "forcing one controlled panic to preserve the runtime diagnostic"
+echo c > /proc/sysrq-trigger 2>/dev/null
+
+while :; do
+	sleep 60
+done

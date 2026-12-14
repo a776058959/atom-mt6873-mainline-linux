@@ -1,0 +1,94 @@
+name: Build U-Boot (MT6873 atom)
+
+on:
+  workflow_dispatch:
+    inputs:
+      uboot_ref:
+        description: U-Boot ref (branch or tag)
+        required: true
+        default: master
+  push:
+    branches:
+      - ci/iommu-dma-v130
+    paths:
+      - 'uboot/**'
+      - '.github/workflows/build-uboot-mt6873.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UBOOT_REF: ${{ github.event.inputs.uboot_ref || 'master' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross compiler and dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu bc bison flex libssl-dev swig \
+            python3-setuptools python3-dev device-tree-compiler
+
+      # The checked-out repository already contains a uboot/ directory holding
+      # the board support, so the upstream tree has to live outside it.
+      - name: Fetch U-Boot
+        run: |
+          git clone --depth 1 --branch "$UBOOT_REF" \
+            https://github.com/u-boot/u-boot.git "$RUNNER_TEMP/uboot-src"
+          git -C "$RUNNER_TEMP/uboot-src" log -1 --format='%H %ad' --date=iso
+
+      # Upstream keeps moving the registration points around, so the board
+      # files are copied in and the anchors are patched by an idempotent
+      # script rather than by a line-numbered diff.
+      - name: Install MT6873 board support
+        run: |
+          chmod +x uboot/register-mt6873.sh
+          uboot/register-mt6873.sh "$RUNNER_TEMP/uboot-src" "$PWD/uboot/overlay"
+          git -C "$RUNNER_TEMP/uboot-src" status --short
+
+      - name: Configure
+        working-directory: ${{ runner.temp }}/uboot-src
+        run: |
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- mt6873_atom_defconfig
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "--- key symbols ---"
+          grep -E '^(CONFIG_TARGET_MT6873|CONFIG_SYS_BOARD|CONFIG_SYS_CONFIG_NAME|CONFIG_DEFAULT_DEVICE_TREE|CONFIG_UFS|CONFIG_UFS_MEDIATEK|CONFIG_MTK_SERIAL|CONFIG_DM_REGULATOR_MT6359)=' .config || true
+          grep -q '^CONFIG_TARGET_MT6873=y$' .config
+          grep -q '^CONFIG_SYS_BOARD="mt6873"$' .config
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/uboot-src
+        run: |
+          set -o pipefail
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" 2>&1 | tee build-uboot.log
+          if grep -Eiq '(^|: )(warning|error):' build-uboot.log; then
+            echo '[FATAL] compiler warning or error found'
+            grep -Ei '(^|: )(warning|error):' build-uboot.log | head -40
+            exit 1
+          fi
+
+      - name: Collect outputs
+        if: always()
+        run: |
+          mkdir -p out
+          SRC="$RUNNER_TEMP/uboot-src"
+          for f in u-boot.bin u-boot.bin.gz u-boot u-boot-dtb.bin u-boot.dtb; do
+            cp "$SRC/$f" out/ 2>/dev/null || true
+          done
+          cp "$SRC/.config" out/config.txt 2>/dev/null || true
+          cp "$SRC/build-uboot.log" out/ 2>/dev/null || true
+          cp "$SRC/arch/arm/dts/mt6873-atom.dtb" out/ 2>/dev/null || true
+          ls -la out/
+          cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Upload build outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uboot-mt6873-atom
+          path: out/
+          retention-days: 14

@@ -1,0 +1,14 @@
+diff --git a/Documentation/devicetree/bindings/display/mediatek/mediatek,rdma.yaml b/Documentation/devicetree/bindings/display/mediatek/mediatek,rdma.yaml
+--- a/Documentation/devicetree/bindings/display/mediatek/mediatek,rdma.yaml
++++ b/Documentation/devicetree/bindings/display/mediatek/mediatek,rdma.yaml
+@@ -76,8 +76,9 @@
+       mediatek,rdma-fifo-size of mt8173-rdma0 is 8K
+       mediatek,rdma-fifo-size of mt8183-rdma0 is 5K
+       mediatek,rdma-fifo-size of mt8183-rdma1 is 2K
++      mediatek,rdma-fifo-size of mt6873-rdma0 is 35K
+     $ref: /schemas/types.yaml#/definitions/uint32
+-    enum: [8192, 5120, 2048]
++    enum: [35840, 8192, 5120, 2048]
+ 
+   mediatek,gce-client-reg:
+     description: The register of client driver can be configured by gce with

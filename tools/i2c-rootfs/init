@@ -1,0 +1,137 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev /run /tmp
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "ATOM-I2C0-V87: $*" > "$KMSG"
+}
+
+value()
+{
+	if [ -r "$1" ]; then
+		head -n 1 "$1" 2>/dev/null
+	else
+		echo unavailable
+	fi
+}
+
+log "marker=ATOM-I2C0-V87"
+log "purpose=FT3518 IRQ bias, ACK status, clocks and register probe"
+log "kernel=$(value /proc/version)"
+log "cmdline=$(value /proc/cmdline)"
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 120
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+count=0
+while [ ! -c /dev/i2c-0 ] && [ "$count" -lt 30 ]; do
+	sleep 1
+	count=$((count + 1))
+done
+
+log "i2c0_wait_seconds=$count"
+log "i2c0_device=$( [ -c /dev/i2c-0 ] && echo present || echo absent )"
+log "i2c0_name=$(value /sys/bus/i2c/devices/i2c-0/name)"
+log "i2c0_of_node=$(value /sys/bus/i2c/devices/i2c-0/of_node/name)"
+log "i2c0_modalias=$(value /sys/bus/i2c/devices/i2c-0/modalias)"
+
+count=0
+while [ ! -c /dev/gpiochip0 ] && [ "$count" -lt 20 ]; do
+	sleep 1
+	count=$((count + 1))
+done
+log "gpiochip_wait_seconds=$count"
+log "gpiochip0=$( [ -c /dev/gpiochip0 ] && echo present || echo absent )"
+log "gpiochip0_label=$(value /sys/class/gpio/gpiochip0/label)"
+for gpio_device in /dev/gpiochip*; do
+	[ -c "$gpio_device" ] || continue
+	log "gpio_device=$gpio_device"
+done
+
+log "mt6360_regulator_driver=$( [ -d /sys/bus/platform/drivers/mt6360-regulator ] && echo present || echo absent )"
+for bound_device in /sys/bus/platform/drivers/mt6360-regulator/mt6360-regulator.*; do
+	[ -e "$bound_device" ] || continue
+	log "mt6360_regulator_bound=${bound_device##*/}"
+done
+
+regulator_count=0
+vtp_found=0
+for name_path in /sys/class/regulator/regulator.*/name; do
+	[ -r "$name_path" ] || continue
+	regulator_name=$(head -n 1 "$name_path" 2>/dev/null)
+	regulator_count=$((regulator_count + 1))
+	log "regulator_name=$regulator_name"
+	case "$regulator_name" in
+	VIO18|VIO28|VCN18|VCN33_1_WIFI|VCN33_2_WIFI|VCAMIO|VFE28)
+		log "rail_name=$regulator_name state=$(value "$regulator_dir/state") microvolts=$(value "$regulator_dir/microvolts") num_users=$(value "$regulator_dir/num_users")"
+		;;
+	esac
+	[ "$regulator_name" = "vtp" ] || continue
+	vtp_found=1
+	regulator_dir=${name_path%/name}
+	log "vtp_state=$(value "$regulator_dir/state")"
+	log "vtp_microvolts=$(value "$regulator_dir/microvolts")"
+	log "vtp_num_users=$(value "$regulator_dir/num_users")"
+done
+log "regulator_count=$regulator_count"
+log "vtp_found=$vtp_found"
+
+if [ -r /sys/kernel/debug/clk/clk_summary ]; then
+	grep -Ei 'i2c0|i2c5|ap_dma' /sys/kernel/debug/clk/clk_summary |
+		while IFS= read -r line; do
+			log "clk=$line"
+		done
+fi
+
+for pinmux in /sys/kernel/debug/pinctrl/*/pinmux-pins; do
+	[ -r "$pinmux" ] || continue
+	grep -E 'pin (20|21|204|205):|GPIO(20|21|204|205)' "$pinmux" |
+		while IFS= read -r line; do
+			log "pinmux=$line"
+		done
+done
+
+probe_status=127
+if [ -x /bin/i2cprobe ] && [ -c /dev/i2c-0 ]; then
+	timeout 15 /bin/i2cprobe > /tmp/i2cprobe.log 2>&1
+	probe_status=$?
+fi
+log "i2cprobe_status=$probe_status"
+
+if [ -r /tmp/i2cprobe.log ]; then
+	tail -n 120 /tmp/i2cprobe.log |
+		while IFS= read -r line; do
+			log "i2cprobe=$line"
+		done
+else
+	log "i2cprobe_log=unavailable"
+fi
+
+kill "$watchdog_pid" 2>/dev/null
+log "watchdog=cancelled"
+log "forcing one controlled panic to preserve the I2C0 diagnostic log"
+echo c > /proc/sysrq-trigger 2>/dev/null
+
+while :; do
+	sleep 60
+done

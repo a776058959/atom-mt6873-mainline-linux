@@ -1,0 +1,70 @@
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c b/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
+index b1ff91b..a291b35 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
+@@ -26,6 +26,7 @@ struct s6e8fc01 {
+ 	struct gpio_desc *enable_gpio;
+ 	struct gpio_desc *reset_gpio;
+ 	bool prepared;
++	bool supply_enabled;
+ };
+ 
+ static inline struct s6e8fc01 *to_s6e8fc01(struct drm_panel *panel)
+@@ -123,16 +124,23 @@ static int s6e8fc01_prepare(struct drm_panel *panel)
+ 	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
+ 	usleep_range(10000, 11000);
+ 
+-	ret = regulator_set_voltage(ctx->supply, 3000000, 3000000);
+-	if (ret)
+-		goto err_disable;
+-
+-	ret = regulator_enable(ctx->supply);
+-	if (ret)
+-		goto err_disable;
++	if (!ctx->supply_enabled) {
++		ret = regulator_set_voltage(ctx->supply, 3000000, 3000000);
++		if (ret)
++			goto err_disable;
++		ret = regulator_enable(ctx->supply);
++		if (ret)
++			goto err_disable;
++		ctx->supply_enabled = true;
++	}
++	usleep_range(10000, 11000);
+ 
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+-	usleep_range(1000, 2000);
++	usleep_range(10000, 11000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	usleep_range(10000, 11000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	usleep_range(10000, 11000);
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+ 	usleep_range(10000, 11000);
+ 
+@@ -163,7 +171,10 @@ static int s6e8fc01_prepare(struct drm_panel *panel)
+ 
+ err_power_off:
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+-	regulator_disable(ctx->supply);
++	if (ctx->supply_enabled) {
++		regulator_disable(ctx->supply);
++		ctx->supply_enabled = false;
++	}
+ err_disable:
+ 	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
+ 	dev_info(&ctx->dsi->dev, "prepare: exit ret=%d prepared=%d\n", ret, ctx->prepared);
+@@ -181,10 +192,10 @@ static int s6e8fc01_unprepare(struct drm_panel *panel)
+ 
+ 	ret = s6e8fc01_off(ctx);
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+-	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
+-	regulator_disable(ctx->supply);
+ 	ctx->prepared = false;
+-	dev_info(&ctx->dsi->dev, "unprepare: exit ret=%d prepared=%d\n", ret, ctx->prepared);
++	dev_info(&ctx->dsi->dev,
++		 "unprepare: exit ret=%d prepared=%d power_retained=%d\n",
++		 ret, ctx->prepared, ctx->supply_enabled);
+ 
+ 	return ret;
+ }

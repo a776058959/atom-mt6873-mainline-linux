@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: atom mainline <atom@example.invalid>
+Date: Fri, 4 Dec 2026 12:00:00 +0800
+Subject: [PATCH] power: supply: adc-battery: add micro-unit input property
+
+The generic adc-battery driver assumes iio_read_channel_processed()
+returns millivolts/milliamps and multiplies voltage/current by 1000 for
+the power_supply micro-unit ABI.
+
+The MT6360 ADC returns processed values already in microvolts and
+microamps. Add an opt-in DT property so such providers can be consumed
+without a board-specific power_supply driver.
+
+Signed-off-by: atom mainline <atom@example.invalid>
+---
+ .../devicetree/bindings/power/supply/adc-battery.yaml      | 7 +++++++
+ drivers/power/supply/generic-adc-battery.c                 | 5 ++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/adc-battery.yaml b/Documentation/devicetree/bindings/power/supply/adc-battery.yaml
+--- a/Documentation/devicetree/bindings/power/supply/adc-battery.yaml
++++ b/Documentation/devicetree/bindings/power/supply/adc-battery.yaml
+@@ -44,6 +44,13 @@ properties:
+       - enum: [ current, power, temperature ]
+       - enum: [ power, temperature ]
+       - const: temperature
+ 
++  iio-values-are-micro:
++    description:
++      IIO processed voltage/current values are already in microvolts and
++      microamps. The driver normally converts millivolt/milliamp values to
++      the power_supply micro-unit ABI.
++    type: boolean
++
+   monitored-battery: true
+ 
+diff --git a/drivers/power/supply/generic-adc-battery.c b/drivers/power/supply/generic-adc-battery.c
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -47,7 +47,8 @@ struct gab {
+ 	struct iio_channel *channel[GAB_MAX_CHAN_TYPE];
+ 	struct delayed_work bat_work;
+ 	int status;
+ 	struct gpio_desc *charge_finished;
++	bool values_are_micro;
+ };
+ 
+ static struct gab *to_generic_bat(struct power_supply *psy)
+@@ -98,7 +99,7 @@ static int gab_read_channel(struct gab *adc_bat, enum gab_chan_type channel,
+ 	if (channel == GAB_TEMP)
+ 		*result /= 100; /* Convert from milli- to deci-degree */
+-	else
++	else if (!adc_bat->values_are_micro)
+ 		*result *= 1000;
+ 
+ 	return 0;
+ }
+@@ -181,6 +182,9 @@ static int gab_probe(struct platform_device *pdev)
+ 	psy_desc->get_property = gab_get_property;
+ 	psy_desc->external_power_changed = gab_ext_power_changed;
+ 
++	adc_bat->values_are_micro =
++		device_property_read_bool(&pdev->dev, "iio-values-are-micro");
++
+ 	/*
+ 	 * copying the static properties and allocating extra memory for holding
+ 	 * the extra configurable properties received from platform data.

@@ -66,9 +66,20 @@ jobs:
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/clock/mediatek,mt6873-clock.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/connector/usb-connector.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/display/mediatek/mediatek,ovl.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/display/mediatek/mediatek,ovl-2l.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/display/mediatek/mediatek,rdma.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/display/panel/samsung,s6e8fc01.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/i2c/i2c-mt65xx.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/input/mediatek,mt6779-keypad.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/input/touchscreen/focaltech,ft3518.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/iio/adc/mediatek,mt6360-adc.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/iio/adc/mediatek,mt6359-auxadc.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/iommu/mediatek,iommu.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/mailbox/mediatek,gce-mailbox.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/memory-controllers/mediatek,smi-common.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/memory-controllers/mediatek,smi-larb.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/mfd/mediatek,mt6360.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/mfd/mediatek,mt6397.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml"
@@ -76,8 +87,12 @@ jobs:
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/phy/mediatek,ufs-phy.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/pinctrl/mediatek,mt6873-pinctrl.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/power/mediatek,power-controller.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/power/supply/adc-battery.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/power/supply/battery.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/power/supply/mt6360_charger.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/regulator/mt6315-regulator.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/regulator/mt6359-regulator.yaml"
+          SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/spmi/mtk,spmi-mtk-pmif.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/soc/mediatek/mediatek,pwrap.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/soc/mediatek/mediatek,mutex.yaml"
           SCHEMA_FILES="$SCHEMA_FILES:Documentation/devicetree/bindings/ufs/mediatek,ufs.yaml"
@@ -97,7 +112,7 @@ jobs:
             2>&1 | tee dtbs-check.log
 
           if grep -Eiq \
-            'yamllint: error|(^|: )(warning( |:)|error:)|Traceback' \
+            'yamllint: error|(^|: )(warning( |:)|error:)|conditional failed|is a required property|is not one of|from schema \$id:|Traceback' \
             dt-binding-check.log dtbs-check.log; then
             echo '[FATAL] DT checks reported warnings, errors or schema messages'
             exit 1

@@ -1,0 +1,12 @@
+diff --git a/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml b/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
+index be19818..2cd090b 100644
+--- a/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
++++ b/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
+@@ -43,6 +43,7 @@ properties:
+               - allwinner,sun55i-a523-mali
+               - mediatek,mt8188-mali
+               - mediatek,mt8192-mali
++              - mediatek,mt6875-mali
+               - mediatek,mt8370-mali
+           - const: arm,mali-valhall-jm # Mali Valhall GPU model/revision is fully discoverable
+ 

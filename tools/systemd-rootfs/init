@@ -1,0 +1,245 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev /run /tmp /overlay
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "ATOM-SYSTEMD-V89: $*" > "$KMSG"
+}
+
+value()
+{
+	if [ -r "$1" ]; then
+		head -n 1 "$1" 2>/dev/null
+	else
+		echo unavailable
+	fi
+}
+
+log_file()
+{
+	local file="$1"
+	local prefix="$2"
+	local limit="$3"
+	local line
+
+	if [ ! -r "$file" ]; then
+		log "${prefix}=unavailable"
+		return
+	fi
+
+	tail -n "$limit" "$file" 2>/dev/null |
+		while IFS= read -r line; do
+			log "${prefix}=${line}"
+		done
+}
+
+cleanup_mounts()
+{
+	umount /newroot/dev/pts 2>/dev/null
+	umount /newroot/dev/shm 2>/dev/null
+	umount /newroot/dev 2>/dev/null
+	umount /newroot/sys/fs/cgroup 2>/dev/null
+	umount /newroot/sys 2>/dev/null
+	umount /newroot/proc 2>/dev/null
+	umount /newroot/run 2>/dev/null
+	umount /newroot/tmp 2>/dev/null
+	umount /newroot/usr/share 2>/dev/null
+	umount /newroot/usr/bin 2>/dev/null
+	umount /newroot 2>/dev/null
+	umount /overlay 2>/dev/null
+	umount /arch 2>/dev/null
+}
+
+log "marker=ATOM-SYSTEMD-V89"
+log "purpose=read-only Arch lowerdir with volatile systemd overlay"
+log "kernel=$(value /proc/version)"
+log "cmdline=$(value /proc/cmdline)"
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 150
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+count=0
+while [ ! -b /dev/sdc61 ] && [ "$count" -lt 60 ]; do
+	sleep 1
+	count=$((count + 1))
+done
+log "linuxdata_wait_seconds=$count"
+mkdir -p /newroot
+mount -t ext4 /dev/sdc61 /newroot
+root_rc=$?
+log "linuxdata_mount_rc=$root_rc"
+if [ "$root_rc" -ne 0 ]; then
+	log "linuxdata_mount=failed"
+	kill "$watchdog_pid" 2>/dev/null
+	echo c > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
+fi
+if [ -f /denial.pkg.tar.zst ] && [ ! -f /newroot/root/denial.pkg.tar.zst ]; then
+	cp /denial.pkg.tar.zst /newroot/root/denial.pkg.tar.zst
+	log "denial_pkg_copied=yes"
+fi
+for tool in /bin/sh /usr/bin/mount /usr/bin/systemctl; do
+	if [ -x "/newroot$tool" ]; then
+		log "rootfs_tool=$tool:ok"
+	else
+		log "rootfs_tool=$tool:missing"
+	fi
+done
+log "systemd_version=$(chroot /newroot /usr/lib/systemd/systemd --version 2>/dev/null | head -n 1)"
+
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/tmp
+mount -t sysfs sysfs /newroot/sys
+mount -t proc proc /newroot/proc
+mount -t devtmpfs devtmpfs /newroot/dev
+mkdir -p /newroot/dev/pts /newroot/dev/shm
+mount -t devpts devpts /newroot/dev/pts
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /newroot/dev/shm
+mkdir -p /newroot/sys/fs/cgroup
+mount -t cgroup2 cgroup2 /newroot/sys/fs/cgroup
+mount -t tmpfs -o mode=0755 tmpfs /newroot/run
+mount -t tmpfs -o mode=1777 tmpfs /newroot/tmp
+log "real_boot_mounts=ok"
+
+mkdir -p /newroot/etc/systemd/system
+mkdir -p /newroot/etc/systemd/journald.conf.d
+cat > /newroot/etc/systemd/journald.conf.d/atom.conf <<'EOF'
+[Journal]
+Storage=volatile
+SystemMaxUse=16M
+EOF
+if ! ln -sfn /dev/null /newroot/etc/fstab; then
+	log "fstab_mask=failed"
+	cleanup_mounts
+	kill "$watchdog_pid" 2>/dev/null
+	echo c > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
+fi
+for unit in \
+	p2-log-early.service \
+	p2-log-multi.service \
+	p2-screen.service \
+	p2-console.service \
+	sshd.service \
+	systemd-networkd.service \
+	systemd-networkd.socket \
+	systemd-networkd-wait-online.service \
+	systemd-resolved.service \
+	systemd-timesyncd.service \
+	serial-getty@ttyS0.service \
+	getty@tty1.service \
+	getty@ttyGS0.service; do
+	if ! ln -sfn /dev/null "/newroot/etc/systemd/system/$unit"; then
+		log "unit_mask_failed=$unit"
+		cleanup_mounts
+		kill "$watchdog_pid" 2>/dev/null
+		echo c > /proc/sysrq-trigger 2>/dev/null
+		while :; do sleep 60; done
+	fi
+done
+
+cat > /newroot/etc/systemd/system/atom-systemd-ready.service <<'EOF'
+[Unit]
+Description=Atom systemd multi-user diagnostic marker
+After=basic.target local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "ATOM-SYSTEMD-V89: multi_user_marker_ran=yes" >/dev/kmsg; touch /run/atom-systemd-ready'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p /newroot/etc/systemd/system/multi-user.target.wants
+ln -sf ../atom-systemd-ready.service \
+	/newroot/etc/systemd/system/multi-user.target.wants/atom-systemd-ready.service
+
+cat > /newroot/etc/systemd/system/atom-weston.service <<'EOF'
+[Unit]
+Description=Atom Weston DRM session
+After=seatd.service
+Requires=seatd.service
+
+[Service]
+Environment=XDG_RUNTIME_DIR=/run/user/0
+ExecStart=/usr/bin/weston --backend=drm-backend.so
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../atom-weston.service /newroot/etc/systemd/system/multi-user.target.wants/atom-weston.service
+
+cat > /newroot/etc/systemd/system/atom-serial-shell.service <<'EOF'
+[Unit]
+Description=Atom USB ACM root shell
+After=dev-ttyGS0.device
+[Service]
+ExecStart=-/usr/bin/agetty --autologin root --noclear ttyGS0 115200 vt100
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../atom-serial-shell.service /newroot/etc/systemd/system/multi-user.target.wants/atom-serial-shell.service
+
+cat > /newroot/etc/systemd/system/atom-diag-dump.service <<'EOF'
+[Unit]
+Description=Atom V219 diagnostic dump to cache
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 15; { date; echo multi-user=$(systemctl is-active multi-user.target); systemctl status serial-getty@ttyGS0.service atom-serial-shell.service --no-pager -l; ls -l /dev/ttyGS*; cat /sys/class/udc/*/state; ps -ef; } > /cache/v219-diag.txt 2>&1'
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../atom-diag-dump.service /newroot/etc/systemd/system/multi-user.target.wants/atom-diag-dump.service
+
+mount -t configfs none /newroot/sys/kernel/config 2>/dev/null
+G=/newroot/sys/kernel/config/usb_gadget/g1
+mkdir -p "$G"
+echo 0x1d6b > "$G/idVendor"
+echo 0x0104 > "$G/idProduct"
+mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409"
+echo atom-v218 > "$G/strings/0x409/serialnumber"
+echo dsh > "$G/strings/0x409/manufacturer"
+echo atom-mainline > "$G/strings/0x409/product"
+echo acm > "$G/configs/c.1/strings/0x409/configuration"
+mkdir -p "$G/functions/acm.GS0"
+ln -sfn "$G/functions/acm.GS0" "$G/configs/c.1/acm.GS0"
+udc=none
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+	udc=$(ls /newroot/sys/class/udc 2>/dev/null | head -n 1)
+	[ -n "$udc" ] && break
+	sleep 1
+done
+log "gadget_udc=${udc:-none}"
+if [ -n "$udc" ]; then
+	echo "$udc" > "$G/UDC"
+	log "gadget_bind_rc=$?"
+fi
+sync
+log "switch_root=begin"
+kill "$watchdog_pid" 2>/dev/null
+exec switch_root /newroot /usr/lib/systemd/systemd --system

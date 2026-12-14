@@ -1,0 +1,43 @@
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index 05f709b..b40ced3 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -224,12 +224,20 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 
+ 	mutex_lock(&rtc->lock);
+ 	/*
+-	 * The first resume can leave RTC_BBPU_2SEC_CK_SEL set. Clear it
+-	 * before re-arming so the 1 Hz alarm comparator keeps running.
++	 * The first resume leaves the RTC in the 2SEC/auto state
++	 * (RTC_BBPU bit 7). Mirror the vendor BBPU clear/reload sequence
++	 * before arming the next alarm.
+ 	 */
++	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_BBPU,
++			   RTC_BBPU_KEY | RTC_BBPU_CLR | RTC_BBPU_PWREN);
++	if (ret < 0)
++		goto exit;
++	ret = mtk_rtc_write_trigger(rtc);
++	if (ret < 0)
++		goto exit;
+ 	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_BBPU,
+-				 RTC_BBPU_KEY | RTC_BBPU_2SEC_CK_SEL,
+-				 RTC_BBPU_KEY);
++				 RTC_BBPU_KEY | RTC_BBPU_RELOAD,
++				 RTC_BBPU_KEY | RTC_BBPU_RELOAD);
+ 	if (ret < 0)
+ 		goto exit;
+ 	ret = mtk_rtc_write_trigger(rtc);
+diff --git a/include/linux/mfd/mt6397/rtc.h b/include/linux/mfd/mt6397/rtc.h
+index 5511012..d42d5f3 100644
+--- a/include/linux/mfd/mt6397/rtc.h
++++ b/include/linux/mfd/mt6397/rtc.h
+@@ -15,6 +15,9 @@
+ #include <linux/rtc.h>
+ 
+ #define RTC_BBPU               0x0000
++#define RTC_BBPU_PWREN         BIT(0)
++#define RTC_BBPU_CLR           BIT(1)
++#define RTC_BBPU_RELOAD        BIT(5)
+ #define RTC_BBPU_CBUSY         BIT(6)
+ #define RTC_BBPU_2SEC_CK_SEL   BIT(7)
+ #define RTC_BBPU_KEY            (0x43 << 8)

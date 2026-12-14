@@ -1,0 +1,594 @@
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d729397..82b5186 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -89,4 +89,24 @@ config MTK_SOCINFO
+ 	  information about the SoC to the userspace including the
+ 	  manufacturer name, marketing name and soc name.
+ 
++config MT6873_DVFSRC_PROBE
++	bool "MT6873 DVFSRC MMIO request probe"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on DEBUG_FS
++	help
++	  Debug driver for the MediaTek MT6873 DVFSRC block.
++
++	  The CPU clock on this SoC belongs to the CPUSYS firmware, and the
++	  AP side can only raise a VCORE request for it to act on.  The
++	  vendor driver proves that this works through plain MMIO on this
++	  board; the mainline mtk-dvfsrc driver is not usable here because it
++	  wants MTK_SIP_DVFSRC_INIT/START from the secure monitor, which this
++	  platform's ATF rejects with -2.
++
++	  This driver programs the vendor init table and exposes the request
++	  path under /sys/kernel/debug/mt6873_dvfsrc so the sequence can be
++	  validated on hardware.
++
++	  Say N unless you are bringing up a board based on this SoC.
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573..58629be 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MT6873_DVFSRC_PROBE) += mt6873-dvfsrc-probe.o
+diff --git a/drivers/soc/mediatek/mt6873-dvfsrc-probe.c b/drivers/soc/mediatek/mt6873-dvfsrc-probe.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6873-dvfsrc-probe.c
+@@ -0,0 +1,551 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6873 / MT6875 DVFSRC vcore request probe.
++ *
++ * The CPU clock on this SoC is not controlled by an AP-visible PLL: the
++ * CPUSYS firmware owns the ARM PLLs and the frequency tables live in the
++ * 0x11bc00 CSRAM block that the bootloader publishes.  What the AP side
++ * can do is raise a request through the DVFSRC block; the firmware picks
++ * the request up and performs the relock together with the matching
++ * voltage step.
++ *
++ * This driver only exercises that request path so it can be validated on
++ * hardware:
++ *
++ *   - read DVFSRC_BASIC_CONTROL to confirm the block is alive
++ *   - decode the current VCORE level from DVFSRC_CURRENT_LEVEL (bitmap:
++ *     the position of the lowest set bit is the level index)
++ *   - write a requested level into DVFSRC_SW_REQ3 bits[6:4]
++ *   - poll DVFSRC_TARGET_LEVEL until the firmware has taken the request
++ *     and DVFSRC_VCORE_REQUEST reports the new level
++ *
++ * Everything is exposed through debugfs so the sequence can be driven by
++ * hand before anything is wired into a cpufreq policy:
++ *
++ *   /sys/kernel/debug/mt6873_dvfsrc/state   - decoded status
++ *   /sys/kernel/debug/mt6873_dvfsrc/req     - echo a level 0..7
++ *   /sys/kernel/debug/mt6873_dvfsrc/raw     - echo "OFFSET [VALUE]" rw
++ *
++ * Deliberately does NOT touch 0x11bc00..0x11c3ff: that window holds the
++ * firmware's frequency tables, and a previous attempt to map it as a
++ * cpufreq-hw LUT both read garbage and clobbered the tables, which broke
++ * the DSI clock and left the panel dark.
++ */
++
++#include <linux/ctype.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++/* DVFSRC register offsets, from the vendor mtk_dvfsrc_reg_v2.h */
++#define DVFSRC_BASIC_CONTROL		0x000
++#define DVFSRC_SW_REQ3			0x00c
++#define DVFSRC_VCORE_REQUEST		0x06c
++#define DVFSRC_CURRENT_FORCE		0xd6c
++#define DVFSRC_TARGET_FORCE		0xd70
++#define DVFSRC_CURRENT_LEVEL		0xd44
++#define DVFSRC_TARGET_LEVEL		0xd48
++
++/*
++ * Force path: BASIC_CONTROL bit 15 arms TARGET_FORCE, and TARGET_FORCE
++ * takes one bit per DVFS level (bit N = force level N).  Unlike the
++ * SW_REQ3 path this one is not index-inverted, and it covers all 21
++ * DVFS levels instead of only the four VCORE voltage steps.
++ */
++#define FORCE_EN_TAR_SHIFT		15
++#define FORCE_EN_TAR_MASK		0x1
++
++/* VCORE request field inside SW_REQ3 */
++#define VCORE_SW_AP_SHIFT		4
++#define VCORE_SW_AP_MASK		0x7
++
++/* OPP counts, from the vendor helio-dvfsrc-opp-mt6873.h */
++#define VCORE_OPP_NUM			4
++#define VCORE_DVFS_OPP_NUM		21
++
++/* DVFSRC_BASIC_CONTROL bit that tells whether the block is enabled */
++#define DVFSRC_EN_BIT			BIT(8)
++
++/*
++ * The DVFSRC block comes out of reset almost completely unconfigured
++ * (BASIC_CONTROL reads 0x08).  The vendor driver programs the register
++ * set below at probe time and only then writes the final BASIC_CONTROL
++ * value 0x6698054b; without it the block never reports a current level
++ * and any vcore request is silently ignored.  Offsets and values are
++ * taken from the vendor dvfsrc_init_configs[] table for MT6873.
++ */
++struct dvfsrc_init_reg {
++	u32 offset;
++	u32 value;
++};
++
++static const struct dvfsrc_init_reg dvfsrc_init_table[] = {
++	{ 0xA60, 0x0000001E },
++	{ 0x314, 0x00001965 },
++	{ 0xF8, 0x00000015 },
++	{ 0x318, 0x000EE000 },
++	{ 0xA34, 0x00000019 },
++	{ 0xA38, 0x00000026 },
++	{ 0xA3C, 0x00000033 },
++	{ 0xA40, 0x0000003B },
++	{ 0xA44, 0x0000004C },
++	{ 0xD18, 0x00000066 },
++	{ 0xD1C, 0x00000066 },
++	{ 0x100, 0x50436053 },
++	{ 0x104, 0x40335042 },
++	{ 0x108, 0x40314032 },
++	{ 0x10C, 0x30223023 },
++	{ 0x110, 0x20133021 },
++	{ 0x114, 0x20112012 },
++	{ 0x118, 0x10032010 },
++	{ 0x11C, 0x10011002 },
++	{ 0xD4C, 0x00131000 },
++	{ 0xD50, 0x00110012 },
++	{ 0xD54, 0x00000010 },
++	{ 0x30C, 0x00000040 },
++	{ 0x294, 0x00000004 },
++	{ 0xA64, 0x000D20D2 },
++	{ 0xA68, 0x00200802 },
++	{ 0xA6C, 0x00200802 },
++	{ 0xA70, 0x00200800 },
++	{ 0xA74, 0x00400802 },
++	{ 0xA78, 0x00601404 },
++	{ 0xA7C, 0x00D02C09 },
++	{ 0xA80, 0x00000012 },
++	{ 0xA84, 0x00000024 },
++	{ 0xAA8, 0x00000000 },
++	{ 0xAAC, 0x00000000 },
++	{ 0xAB0, 0x00034800 },
++	{ 0xA88, 0x04B12C4B },
++	{ 0xA8C, 0x04B12C4B },
++	{ 0xA90, 0x04B12C00 },
++	{ 0xA94, 0x04B12C4B },
++	{ 0xA98, 0x04B12C4B },
++	{ 0xA9C, 0x04B12C4B },
++	{ 0xAA0, 0x0000004B },
++	{ 0xAA4, 0x0000005C },
++	{ 0xAB4, 0x00000000 },
++	{ 0xAB8, 0x00000000 },
++	{ 0xABC, 0x00034800 },
++	{ 0x534, 0x40444440 },
++	{ 0x538, 0x44444444 },
++	{ 0x53C, 0x00400444 },
++	{ 0x540, 0x60000000 },
++	{ 0x524, 0x20222220 },
++	{ 0x528, 0x22222222 },
++	{ 0x52C, 0x00200222 },
++	{ 0x530, 0x60000000 },
++	{ 0x544, 0x00000006 },
++	{ 0x614, 0x00000001 },
++	{ 0x534, 0x40444440 },
++	{ 0x538, 0x44444444 },
++	{ 0x53C, 0x00400444 },
++	{ 0x540, 0x60000000 },
++	{ 0x524, 0x20222220 },
++	{ 0x528, 0x22222222 },
++	{ 0x52C, 0x00200222 },
++	{ 0x530, 0x60000000 },
++	{ 0x544, 0x00000006 },
++	{ 0x614, 0x00000001 },
++	{ 0xA00, 0x00004321 },
++	{ 0xA08, 0x00000065 },
++	{ 0xAE0, 0x66543210 },
++	{ 0xAC4, 0x66654321 },
++	{ 0xA10, 0x54321000 },
++	{ 0xA18, 0x66000000 },
++	{ 0x308, 0x4C2D0000 },
++	{ 0xA14, 0x66543210 },
++	{ 0xE4, 0x00010A29 },
++	{ 0xD38, 0x18A618A6 },
++	{ 0xAC8, 0x18A61183 },
++	{ 0xACC, 0x0D690B80 },
++	{ 0xAD0, 0x070804B0 },
++	{ 0xD3C, 0x18A518A5 },
++	{ 0xAD4, 0x18A51182 },
++	{ 0xAD8, 0x0D680B7F },
++	{ 0xADC, 0x070704AF },
++	{ 0x310, 0x00000006 },
++	{ 0xC8, 0x00000002 },
++	{ 0x280, 0x0000407C },
++	{ 0xD6C, 0x00000001 },
++	{ 0x0, 0x6698444B },
++	{ 0x0, 0x6698054B },
++	{ 0xD6C, 0x00000000 },};
++
++#define POLL_US				1000
++#define POLL_TIMEOUT_US			300000
++
++struct mt6873_dvfsrc {
++	struct device *dev;
++	void __iomem *regs;
++	struct dentry *dbg_dir;
++};
++
++static inline u32 dvfsrc_read(struct mt6873_dvfsrc *d, u32 off)
++{
++	return readl_relaxed(d->regs + off);
++}
++
++static inline void dvfsrc_write(struct mt6873_dvfsrc *d, u32 off, u32 val)
++{
++	writel_relaxed(val, d->regs + off);
++}
++
++static inline void dvfsrc_rmw(struct mt6873_dvfsrc *d, u32 off,
++			      u32 val, u32 mask, u32 shift)
++{
++	u32 cur = dvfsrc_read(d, off);
++
++	cur &= ~(mask << shift);
++	cur |= (val & mask) << shift;
++	dvfsrc_write(d, off, cur);
++}
++
++/*
++ * The firmware publishes the active level as a one-hot bitmap: the index
++ * of the lowest set bit is the level, where a higher index means a lower
++ * frequency.  A zero bitmap means "no level requested".
++ */
++static int dvfsrc_cur_level(struct mt6873_dvfsrc *d)
++{
++	u32 cur = dvfsrc_read(d, DVFSRC_CURRENT_LEVEL);
++	int bit = __builtin_ffs(cur);
++
++	return bit ? bit - 1 : -1;
++}
++
++/*
++ * The bitmap only carries "how far down the scale we are": level N means
++ * the lowest set bit sits at position N.  A zero bitmap means nothing is
++ * requested, which is never "at least" anything.
++ */
++static bool dvfsrc_level_at_least(u32 bitmap, unsigned int level)
++{
++	int bit = __builtin_ffs(bitmap);
++
++	return bit && (unsigned int)(bit - 1) >= level;
++}
++
++static int dvfsrc_req_level(struct mt6873_dvfsrc *d, unsigned int level)
++{
++	u32 target;
++	int ret;
++
++	if (level >= VCORE_DVFS_OPP_NUM) {
++		dev_err(d->dev, "level %u out of range (max %u)\n",
++			level, VCORE_DVFS_OPP_NUM - 1);
++		return -EINVAL;
++	}
++
++	if (dvfsrc_read(d, DVFSRC_BASIC_CONTROL) & DVFSRC_EN_BIT)
++		dev_info(d->dev, "DVFSRC basic control = 0x%08x (enabled)\n",
++			 dvfsrc_read(d, DVFSRC_BASIC_CONTROL));
++	else
++		dev_warn(d->dev, "DVFSRC basic control = 0x%08x (not enabled)\n",
++			 dvfsrc_read(d, DVFSRC_BASIC_CONTROL));
++
++	dev_info(d->dev, "forcing DVFS level %u (was %d)\n",
++		 level, dvfsrc_cur_level(d));
++
++	/* arm the force window, then publish the requested level */
++	dvfsrc_rmw(d, DVFSRC_BASIC_CONTROL, 1,
++		   FORCE_EN_TAR_MASK, FORCE_EN_TAR_SHIFT);
++	dvfsrc_write(d, DVFSRC_TARGET_FORCE, 1u << level);
++
++	/* wait for the firmware to consume the request */
++	ret = readl_relaxed_poll_timeout(d->regs + DVFSRC_CURRENT_FORCE,
++					 target, target == 0,
++					 POLL_US, POLL_TIMEOUT_US);
++	if (ret) {
++		dev_err(d->dev, "timeout waiting for CURRENT_FORCE to clear (0x%08x)\n",
++			dvfsrc_read(d, DVFSRC_CURRENT_FORCE));
++		return ret;
++	}
++
++	/* then wait for it to land */
++	ret = readl_relaxed_poll_timeout(d->regs + DVFSRC_CURRENT_LEVEL,
++					 target,
++					 dvfsrc_level_at_least(target, level),
++					 POLL_US, POLL_TIMEOUT_US);
++	if (ret) {
++		dev_err(d->dev, "timeout waiting for level %u (CURRENT_LEVEL=0x%08x)\n",
++			level, dvfsrc_read(d, DVFSRC_CURRENT_LEVEL));
++		return ret;
++	}
++
++	dev_info(d->dev, "DVFS level now %d (CURRENT_LEVEL=0x%08x VCORE_REQUEST=0x%08x)\n",
++		 dvfsrc_cur_level(d),
++		 dvfsrc_read(d, DVFSRC_CURRENT_LEVEL),
++		 dvfsrc_read(d, DVFSRC_VCORE_REQUEST));
++
++	return 0;
++}
++
++/* ---- debugfs ---------------------------------------------------------- */
++
++static int state_show(struct seq_file *s, void *unused)
++{
++	struct mt6873_dvfsrc *d = s->private;
++	u32 basic = dvfsrc_read(d, DVFSRC_BASIC_CONTROL);
++	u32 sw3 = dvfsrc_read(d, DVFSRC_SW_REQ3);
++	u32 req = dvfsrc_read(d, DVFSRC_VCORE_REQUEST);
++	u32 cur = dvfsrc_read(d, DVFSRC_CURRENT_LEVEL);
++	u32 tgt = dvfsrc_read(d, DVFSRC_TARGET_LEVEL);
++
++	seq_printf(s, "BASIC_CONTROL   = 0x%08x  %s\n", basic,
++		   (basic & DVFSRC_EN_BIT) ? "enabled" : "not enabled");
++	seq_printf(s, "SW_REQ3         = 0x%08x  vcore_req_field=%u\n",
++		   sw3, (sw3 >> VCORE_SW_AP_SHIFT) & VCORE_SW_AP_MASK);
++	seq_printf(s, "VCORE_REQUEST   = 0x%08x\n", req);
++	seq_printf(s, "CURRENT_LEVEL   = 0x%08x  level=%d\n", cur,
++		   dvfsrc_cur_level(d));
++	seq_printf(s, "TARGET_LEVEL    = 0x%08x  %s\n", tgt,
++		   tgt ? "pending" : "idle");
++	seq_printf(s, "VCORE_OPP_NUM   = %u\n", VCORE_OPP_NUM);
++	seq_printf(s, "DVFS_OPP_NUM    = %u\n", VCORE_DVFS_OPP_NUM);
++
++	return 0;
++}
++
++static int state_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, state_show, inode->i_private);
++}
++
++static const struct file_operations state_fops = {
++	.owner = THIS_MODULE,
++	.open = state_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static ssize_t req_write(struct file *file, const char __user *ubuf,
++			 size_t count, loff_t *ppos)
++{
++	struct mt6873_dvfsrc *d = file->private_data;
++	char buf[32];
++	unsigned int level;
++	int ret;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	ret = kstrtouint(strim(buf), 0, &level);
++	if (ret)
++		return ret;
++
++	ret = dvfsrc_req_level(d, level);
++	if (ret)
++		return ret;
++
++	return count;
++}
++
++static int req_open(struct inode *inode, struct file *file)
++{
++	file->private_data = inode->i_private;
++	return 0;
++}
++
++static const struct file_operations req_fops = {
++	.owner = THIS_MODULE,
++	.open = req_open,
++	.write = req_write,
++};
++
++/* Program the vendor's init table and leave the block running. */
++static void dvfsrc_run_init_table(struct mt6873_dvfsrc *d)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(dvfsrc_init_table); i++)
++		dvfsrc_write(d, dvfsrc_init_table[i].offset,
++			      dvfsrc_init_table[i].value);
++
++	dev_info(d->dev, "init table applied (%zu registers), BASIC_CONTROL=0x%08x\n",
++		 ARRAY_SIZE(dvfsrc_init_table),
++		 dvfsrc_read(d, DVFSRC_BASIC_CONTROL));
++}
++
++static ssize_t init_write(struct file *file, const char __user *ubuf,
++			  size_t count, loff_t *ppos)
++{
++	struct mt6873_dvfsrc *d = file->private_data;
++	char buf[8];
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++
++	dvfsrc_run_init_table(d);
++
++	return count;
++}
++
++static int init_open(struct inode *inode, struct file *file)
++{
++	file->private_data = inode->i_private;
++	return 0;
++}
++
++static const struct file_operations init_fops = {
++	.owner = THIS_MODULE,
++	.open = init_open,
++	.write = init_write,
++};
++
++/*
++ * Ad-hoc register accessor limited to the DVFSRC block so the request
++ * path can be poked by hand when something does not behave.
++ *   echo "0x0c"           -> read  DVFSRC + 0x0c
++ *   echo "0x0c 0x10"      -> write DVFSRC + 0x0c = 0x10
++ */
++static ssize_t raw_write(struct file *file, const char __user *ubuf,
++			 size_t count, loff_t *ppos)
++{
++	struct mt6873_dvfsrc *d = file->private_data;
++	char buf[64];
++	char *p, *tok;
++	unsigned long off, val = 0;
++	bool is_write = false;
++	int ret;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	p = strim(buf);
++	tok = p;
++	while (*p && !isspace((unsigned char)*p))
++		p++;
++	if (*p) {
++		*p = '\0';
++		p++;
++		p = strim(p);
++	}
++
++	ret = kstrtoul(tok, 0, &off);
++	if (ret)
++		return ret;
++	if (off & 0x3 || off > 0x1000)
++		return -EINVAL;
++
++	if (*p) {
++		ret = kstrtoul(p, 0, &val);
++		if (ret)
++			return ret;
++		is_write = true;
++	}
++
++	if (is_write) {
++		dvfsrc_write(d, off, (u32)val);
++		dev_info(d->dev, "raw write [0x%03lx] = 0x%08x\n", off, (u32)val);
++	} else {
++		val = dvfsrc_read(d, off);
++		dev_info(d->dev, "raw read  [0x%03lx] = 0x%08x\n", off, (u32)val);
++	}
++
++	return count;
++}
++
++static int raw_open(struct inode *inode, struct file *file)
++{
++	file->private_data = inode->i_private;
++	return 0;
++}
++
++static const struct file_operations raw_fops = {
++	.owner = THIS_MODULE,
++	.open = raw_open,
++	.write = raw_write,
++};
++
++/* ---- probe / remove --------------------------------------------------- */
++
++static int mt6873_dvfsrc_probe(struct platform_device *pdev)
++{
++	struct mt6873_dvfsrc *d;
++	u32 basic;
++	int ret;
++
++	d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++
++	d->dev = &pdev->dev;
++
++	d->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(d->regs))
++		return dev_err_probe(&pdev->dev, PTR_ERR(d->regs),
++				     "failed to map DVFSRC registers\n");
++
++	platform_set_drvdata(pdev, d);
++
++	basic = dvfsrc_read(d, DVFSRC_BASIC_CONTROL);
++	dev_info(d->dev, "DVFSRC probed: BASIC_CONTROL=0x%08x %s\n", basic,
++		 (basic & DVFSRC_EN_BIT) ? "(enabled)" : "(not enabled)");
++	dev_info(d->dev, "initial state: CURRENT_LEVEL=0x%08x level=%d SW_REQ3=0x%08x VCORE_REQUEST=0x%08x\n",
++		 dvfsrc_read(d, DVFSRC_CURRENT_LEVEL), dvfsrc_cur_level(d),
++		 dvfsrc_read(d, DVFSRC_SW_REQ3),
++		 dvfsrc_read(d, DVFSRC_VCORE_REQUEST));
++
++	d->dbg_dir = debugfs_create_dir("mt6873_dvfsrc", NULL);
++	if (IS_ERR_OR_NULL(d->dbg_dir)) {
++		ret = d->dbg_dir ? PTR_ERR(d->dbg_dir) : -ENOMEM;
++		d->dbg_dir = NULL;
++		dev_warn(d->dev, "debugfs unavailable (%d), continuing\n", ret);
++		return 0;
++	}
++
++	debugfs_create_file("state", 0444, d->dbg_dir, d, &state_fops);
++	debugfs_create_file("req", 0200, d->dbg_dir, d, &req_fops);
++	debugfs_create_file("raw", 0200, d->dbg_dir, d, &raw_fops);
++	debugfs_create_file("init", 0200, d->dbg_dir, d, &init_fops);
++
++
++	return 0;
++}
++
++static void mt6873_dvfsrc_remove(struct platform_device *pdev)
++{
++	struct mt6873_dvfsrc *d = platform_get_drvdata(pdev);
++
++	debugfs_remove_recursive(d->dbg_dir);
++}
++
++static const struct of_device_id mt6873_dvfsrc_of_match[] = {
++	{ .compatible = "mediatek,mt6873-dvfsrc-probe" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6873_dvfsrc_of_match);
++
++static struct platform_driver mt6873_dvfsrc_driver = {
++	.probe = mt6873_dvfsrc_probe,
++	.remove = mt6873_dvfsrc_remove,
++	.driver = {
++		.name = "mt6873-dvfsrc-probe",
++		.of_match_table = mt6873_dvfsrc_of_match,
++	},
++};
++module_platform_driver(mt6873_dvfsrc_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6873 DVFSRC vcore request probe");
++MODULE_LICENSE("GPL");

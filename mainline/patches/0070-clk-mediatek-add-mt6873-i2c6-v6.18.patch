@@ -1,0 +1,44 @@
+diff --git a/drivers/clk/mediatek/clk-mt6873.c b/drivers/clk/mediatek/clk-mt6873.c
+index 907bf2c..bf883d0 100644
+--- a/drivers/clk/mediatek/clk-mt6873.c
++++ b/drivers/clk/mediatek/clk-mt6873.c
+@@ -246,6 +246,9 @@ static const struct mtk_gate infra_ao_clks[] = {
+ 	GATE_MTK(CLK_INFRA_AO_I2C0_CG, "infracfg_ao_i2c0_cg",
+ 		 "i2c_sel", &infra_ao_cg_regs, 11,
+ 		 &mtk_clk_gate_ops_setclr),
++	GATE_MTK(CLK_INFRA_AO_I2C6_CG, "infracfg_ao_i2c6_cg",
++		 "i2c_sel", &infra_ao_cg3_regs, 6,
++		 &mtk_clk_gate_ops_setclr),
+ 	GATE_MTK(CLK_INFRA_AO_AP_DMA_PSEUDO_CG,
+ 		 "infracfg_ao_ap_dma_pseudo_cg", "axi_sel",
+ 		 &infra_ao_cg_regs, 12, &mtk_clk_gate_ops_setclr),
+@@ -338,6 +341,9 @@ static const struct mtk_gate imp_iic_wrap_n_clks[] = {
+ 	GATE_IMP_IIC_WRAP_N(CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO,
+ 			    "imp_iic_wrap_n_ap_i2c0_cg_ro",
+ 			    "infracfg_ao_i2c0_cg", 0),
++	GATE_IMP_IIC_WRAP_N(CLK_IMP_IIC_WRAP_N_AP_I2C6_CG_RO,
++			    "imp_iic_wrap_n_ap_i2c6_cg_ro",
++			    "infracfg_ao_i2c6_cg", 1),
+ };
+ 
+ /*
+diff --git a/include/dt-bindings/clock/mt6873-clk.h b/include/dt-bindings/clock/mt6873-clk.h
+index 2ff4a34..e880046 100644
+--- a/include/dt-bindings/clock/mt6873-clk.h
++++ b/include/dt-bindings/clock/mt6873-clk.h
+@@ -66,6 +66,7 @@
+ #define CLK_INFRA_AO_PMIC_CG_AP		2
+ #define CLK_INFRA_AO_GCE_CG		9
+ #define CLK_INFRA_AO_I2C0_CG		12
++#define CLK_INFRA_AO_I2C6_CG		130
+ #define CLK_INFRA_AO_UART0_CG		22
+ #define CLK_INFRA_AO_UART1_CG		23
+ #define CLK_INFRA_AO_SPI0_CG		30
+@@ -94,6 +95,7 @@
+ 
+ /* IMP_IIC_WRAP_N clock IDs. */
+ #define CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO	1
++#define CLK_IMP_IIC_WRAP_N_AP_I2C6_CG_RO	2
+ #define CLK_IMP_IIC_WRAP_N_NR_CLK		3
+ 
+ /* MFGCFG clock IDs. The single upstream-visible gate uses index zero. */

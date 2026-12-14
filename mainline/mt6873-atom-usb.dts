@@ -15,21 +15,25 @@
 #include "mt8192.dtsi"
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/spmi/spmi.h>
 
 /*
  * LK applies the stock atom dtbo after loading this DTB. The vendor
  * fragments explicitly enable I2C6, SPI7 and DSI, and attach complex vendor
- * children to I2C5. Merely leaving the inherited MT8192 nodes disabled is
+ * children to I2C0/I2C5. Merely leaving the inherited MT8192 nodes disabled is
  * insufficient. Remove those nodes and move their fixup labels to disabled
- * placeholders below. I2C5 is recreated as an unlabeled node with verified
- * MT6873 resources so the vendor fragment cannot attach Android-only clients
- * to the real bus.
+ * placeholders below. I2C0/I2C5 are recreated as unlabeled nodes with verified
+ * MT6873 resources so vendor fragments cannot attach Android-only clients to
+ * the real buses.
  */
 &{/soc} {
 	/delete-node/ dsi@14010000;
+	/delete-node/ i2c@11f00000;
 	/delete-node/ i2c@11e00000;
 	/delete-node/ i2c@11f01000;
 	/delete-node/ spi@1101e000;
@@ -45,6 +49,7 @@
 #define ATOM_MT6873_CLK_INFRA_AO_PMIC_CG_AP	2
 #define ATOM_MT6873_CLK_INFRA_AO_GCE_CG		9
 #define ATOM_MT6873_CLK_INFRA_AO_I2C0_CG	12
+#define ATOM_MT6873_CLK_INFRA_AO_I2C6_CG	130
 #define ATOM_MT6873_CLK_INFRA_AO_UART0_CG	22
 #define ATOM_MT6873_CLK_INFRA_AO_UNIPRO_SYSCLK_CG	66
 #define ATOM_MT6873_CLK_INFRA_AO_UFS_MP_SAP_BCLK_CG	68
@@ -53,22 +58,44 @@
 #define ATOM_MT6873_CLK_INFRA_AO_SSUSB_XHCI_CG	86
 #define ATOM_MT6873_CLK_INFRA_AO_AP_DMA_CG	129
 #define ATOM_MT6873_CLK_IMP_IIC_WRAP_W_AP_I2C5_CG_RO	1
+#define ATOM_MT6873_CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO	1
+#define ATOM_MT6873_CLK_IMP_IIC_WRAP_N_AP_I2C6_CG_RO	2
 #define ATOM_MT6873_CLK_TOP_MUX_DISP		5
+#define ATOM_MT6873_CLK_TOP_MUX_MFG_PLL		21
+#define ATOM_MT6873_CLK_TOP_MUX_MFG_REF		22
+#define ATOM_MT6873_CLK_TOP_MUX_SPMI_MST	66
 #define ATOM_MT6873_CLK_MM_DISP_MUTEX0		1
+#define ATOM_MT6873_CLK_MM_DISP_OVL0		3
+#define ATOM_MT6873_CLK_MM_DISP_RDMA0		4
+#define ATOM_MT6873_CLK_MM_DISP_OVL0_2L		5
 #define ATOM_MT6873_CLK_MM_SMI_INFRA		12
 #define ATOM_MT6873_CLK_MM_DSI0			16
 #define ATOM_MT6873_CLK_MM_SMI_COMMON		18
 #define ATOM_MT6873_CLK_MM_SMI_GALS		28
 #define ATOM_MT6873_CLK_MM_SMI_IOMMU		32
 #define ATOM_MT6873_CLK_MM_DSI_DSI0		33
+#define ATOM_MT6873_CLK_MFG_BG3D		0
 
 #define ATOM_MT6873_PINMUX_GPIO111_GPIO	(111 << 8)
 #define ATOM_MT6873_PINMUX_GPIO112_GPIO	(112 << 8)
 #define ATOM_MT6873_PINMUX_GPIO113_GPIO	(113 << 8)
+#define ATOM_MT6873_PINMUX_GPIO20_GPIO	(20 << 8)
+#define ATOM_MT6873_PINMUX_GPIO21_GPIO	(21 << 8)
 #define ATOM_MT6873_PINMUX_GPIO202_SCL5	((202 << 8) | 1)
 #define ATOM_MT6873_PINMUX_GPIO203_SDA5	((203 << 8) | 1)
+#define ATOM_MT6873_PINMUX_GPIO204_SCL0	((204 << 8) | 1)
+#define ATOM_MT6873_PINMUX_GPIO205_SDA0	((205 << 8) | 1)
+#define ATOM_MT6873_PINMUX_GPIO200_SCL6	((200 << 8) | 1)
+#define ATOM_MT6873_PINMUX_GPIO201_SDA6	((201 << 8) | 1)
 
 #define ATOM_MT6873_POWER_DOMAIN_CONN	2
+#define ATOM_MT6873_POWER_DOMAIN_MFG0	3
+#define ATOM_MT6873_POWER_DOMAIN_MFG1	4
+#define ATOM_MT6873_POWER_DOMAIN_MFG2	5
+#define ATOM_MT6873_POWER_DOMAIN_MFG3	6
+#define ATOM_MT6873_POWER_DOMAIN_MFG4	7
+#define ATOM_MT6873_POWER_DOMAIN_MFG5	8
+#define ATOM_MT6873_POWER_DOMAIN_MFG6	9
 #define ATOM_MT6873_POWER_DOMAIN_DIS	17
 
 / {
@@ -92,6 +119,126 @@
 	memory@40000000 {
 		device_type = "memory";
 		reg = <0 0x40000000 0 0x80000000>;
+	};
+
+	/*
+	 * CPU DVFS operating points from the vendor L/B/CCI tables at
+	 * dvfsp@0011bc00. Voltage = code * 6250 uV (mt6315 linear range).
+	 * Codes 38-47 produce voltages below the 300000 uV regulator minimum,
+	 * so the four lowest A55/A76 points are clamped to 300000 uV.
+	 *
+	 * cluster0_opp: Little (Cortex-A55, cpu0-3), Vproc1/vbuck1.
+	 * cluster1_opp: Big (Cortex-A76, cpu4-7), Vproc2/vbuck3.
+	 * Rail mapping follows the observed boot voltage (Vproc1=600000 uV at
+	 * the A55 2000 MHz point) and must be confirmed on hardware.
+	 */
+	cluster0_opp: opp-table-cluster0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-2000000000 { opp-hz = /bits/ 64 <2000000000>; opp-microvolt = <600000>; };
+		opp-1933000000 { opp-hz = /bits/ 64 <1933000000>; opp-microvolt = <575000>; };
+		opp-1866000000 { opp-hz = /bits/ 64 <1866000000>; opp-microvolt = <550000>; };
+		opp-1800000000 { opp-hz = /bits/ 64 <1800000000>; opp-microvolt = <518750>; };
+		opp-1733000000 { opp-hz = /bits/ 64 <1733000000>; opp-microvolt = <500000>; };
+		opp-1666000000 { opp-hz = /bits/ 64 <1666000000>; opp-microvolt = <468750>; };
+		opp-1548000000 { opp-hz = /bits/ 64 <1548000000>; opp-microvolt = <443750>; };
+		opp-1475000000 { opp-hz = /bits/ 64 <1475000000>; opp-microvolt = <412500>; };
+		opp-1375000000 { opp-hz = /bits/ 64 <1375000000>; opp-microvolt = <400000>; };
+		opp-1275000000 { opp-hz = /bits/ 64 <1275000000>; opp-microvolt = <362500>; };
+		opp-1175000000 { opp-hz = /bits/ 64 <1175000000>; opp-microvolt = <337500>; };
+		opp-1075000000 { opp-hz = /bits/ 64 <1075000000>; opp-microvolt = <306250>; };
+		opp-999000000  { opp-hz = /bits/ 64 < 999000000>; opp-microvolt = <300000>; };
+		opp-925000000  { opp-hz = /bits/ 64 < 925000000>; opp-microvolt = <300000>; };
+		opp-850000000  { opp-hz = /bits/ 64 < 850000000>; opp-microvolt = <300000>; };
+		opp-774000000  { opp-hz = /bits/ 64 < 774000000>; opp-microvolt = <300000>; };
+	};
+
+	cluster1_opp: opp-table-cluster1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-2200000000 { opp-hz = /bits/ 64 <2200000000>; opp-microvolt = <625000>; };
+		opp-2133000000 { opp-hz = /bits/ 64 <2133000000>; opp-microvolt = <600000>; };
+		opp-2066000000 { opp-hz = /bits/ 64 <2066000000>; opp-microvolt = <575000>; };
+		opp-2000000000 { opp-hz = /bits/ 64 <2000000000>; opp-microvolt = <550000>; };
+		opp-1933000000 { opp-hz = /bits/ 64 <1933000000>; opp-microvolt = <525000>; };
+		opp-1866000000 { opp-hz = /bits/ 64 <1866000000>; opp-microvolt = <500000>; };
+		opp-1800000000 { opp-hz = /bits/ 64 <1800000000>; opp-microvolt = <468750>; };
+		opp-1651000000 { opp-hz = /bits/ 64 <1651000000>; opp-microvolt = <437500>; };
+		opp-1503000000 { opp-hz = /bits/ 64 <1503000000>; opp-microvolt = <400000>; };
+		opp-1414000000 { opp-hz = /bits/ 64 <1414000000>; opp-microvolt = <381250>; };
+		opp-1295000000 { opp-hz = /bits/ 64 <1295000000>; opp-microvolt = <356250>; };
+		opp-1176000000 { opp-hz = /bits/ 64 <1176000000>; opp-microvolt = <331250>; };
+		opp-1087000000 { opp-hz = /bits/ 64 <1087000000>; opp-microvolt = <306250>; };
+		opp-998000000  { opp-hz = /bits/ 64 < 998000000>; opp-microvolt = <300000>; };
+		opp-909000000  { opp-hz = /bits/ 64 < 909000000>; opp-microvolt = <300000>; };
+		opp-850000000  { opp-hz = /bits/ 64 < 850000000>; opp-microvolt = <300000>; };
+	};
+
+	/*
+	 * The MT6873 mcusys window is at 0x0c53a000+0x1000, the same
+	 * layout MT6877 uses.  Its three muxes pick the ARM PLLs and the
+	 * CCI PLL that drive the CPU clusters.
+	 */
+	mcusys: clock-controller@c53a000 {
+		compatible = "mediatek,mt6873-mcusys";
+		reg = <0 0x0c53a000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
+	/*
+	 * MT6875T segment 3 / segment table 1 values read from the vendor
+	 * /proc/gpufreq/gpufreq_opp_dump. V100 proved that all eight rates
+	 * propagate through the mainline MFGPLL chain; this table now adds the
+	 * PTPOD-corrected VGPU voltage for each validated rate.
+	 *
+	 * VSRAM is not part of the single-supply Panfrost OPP binding. MFG1
+	 * owns the "vsram_others" domain supply, whose hardware-selected value
+	 * is 750000 uV for every MT6875T segment-1 OPP.
+	 */
+	atom_gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-358000000 {
+			opp-hz = /bits/ 64 <358000000>;
+			opp-microvolt = <562500>;
+		};
+
+		opp-440000000 {
+			opp-hz = /bits/ 64 <440000000>;
+			opp-microvolt = <587500>;
+		};
+
+		opp-523000000 {
+			opp-hz = /bits/ 64 <523000000>;
+			opp-microvolt = <600000>;
+		};
+
+		opp-605000000 {
+			opp-hz = /bits/ 64 <605000000>;
+			opp-microvolt = <612500>;
+		};
+
+		opp-688000000 {
+			opp-hz = /bits/ 64 <688000000>;
+			opp-microvolt = <625000>;
+		};
+
+		opp-772000000 {
+			opp-hz = /bits/ 64 <772000000>;
+			opp-microvolt = <668750>;
+		};
+
+		opp-855000000 {
+			opp-hz = /bits/ 64 <855000000>;
+			opp-microvolt = <700000>;
+		};
+
+		opp-902000000 {
+			opp-hz = /bits/ 64 <902000000>;
+			opp-microvolt = <718750>;
+		};
 	};
 
 	/*
@@ -191,6 +338,7 @@
 		mt6360_typec: mt6360-typec-placeholder {
 			status = "disabled";
 		};
+		i2c0: i2c0-placeholder { status = "disabled"; };
 		i2c5: i2c5-placeholder { status = "disabled"; };
 		i2c6: i2c6-placeholder { status = "disabled"; };
 		mt_pmic_vcamio_ldo_reg: mt-pmic-vcamio-ldo-reg-placeholder {
@@ -236,7 +384,7 @@
 
 		lk_scp_shim: scp {
 			compatible = "mediatek,scp";
-			status = "disabled";
+			status = "okay";
 		};
 
 		lk_adsp_common_shim: adsp-common {
@@ -246,10 +394,24 @@
 	};
 
 	soc {
+		keyboard@10010000 {
+			compatible = "mediatek,mt6873-keypad",
+				     "mediatek,mt6779-keypad";
+			reg = <0 0x10010000 0 0x1000>;
+			interrupts = <GIC_SPI 74 IRQ_TYPE_EDGE_RISING 0>;
+			clocks = <&clk26m>;
+			clock-names = "kpd";
+			keypad,num-rows = <8>;
+			keypad,num-columns = <9>;
+			linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEUP)
+					MATRIX_KEY(0, 1, KEY_VOLUMEDOWN)>;
+		};
+
 		/*
-		 * Compile-only DSI probe topology for the next hardware stage.
-		 * Keep both the host and panel disabled until the build and
-		 * schema checks are reviewed. The inherited mt8192 DSI node was
+		 * Stage B panel-attach topology. The PHY and DSI host passed
+		 * their hardware probe gate. Keep the DRM video path disabled:
+		 * enabling the panel here tests probe and mipi_dsi_attach() only,
+		 * not framebuffer scanout. The inherited mt8192 DSI node was
 		 * removed above so the vendor dtbo cannot enable MT8192 data.
 		 */
 		mt6873_dsi: dsi@14010000 {
@@ -265,7 +427,7 @@
 			phy-names = "dphy";
 			#address-cells = <1>;
 			#size-cells = <0>;
-			status = "disabled";
+			status = "okay";
 
 			port {
 				dsi_out: endpoint {
@@ -279,7 +441,7 @@
 				power-supply = <&mt6359_vibr_ldo_reg>;
 				enable-gpios = <&pio 29 GPIO_ACTIVE_HIGH>;
 				reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
-				status = "disabled";
+				status = "okay";
 
 				port {
 					panel_in: endpoint {
@@ -360,7 +522,30 @@
 				interrupt-controller;
 				#interrupt-cells = <1>;
 
-				charger {
+				mt6360_adc: adc {
+					compatible = "mediatek,mt6360-adc";
+					#io-channel-cells = <1>;
+				};
+
+				/*
+				 * The upstream MT6360 regulator driver fixes
+				 * regulators_node to the singular "regulator".
+				 * This also matches the real MT8195/MT8395 board
+				 * DTS files in v6.18.59.
+				 */
+				regulator {
+					compatible = "mediatek,mt6360-regulator";
+
+					mt6360_ldo2: ldo2 {
+						regulator-name = "vtp";
+						regulator-min-microvolt = <3300000>;
+						regulator-max-microvolt = <3300000>;
+						regulator-always-on;
+						regulator-boot-on;
+					};
+				};
+
+				mt6360_charger: charger {
 					compatible = "mediatek,mt6360-chg";
 
 					usb-otg-vbus-regulator {
@@ -410,12 +595,80 @@
 			maximum-speed = "high-speed";
 			status = "okay";
 		};
+
+		/*
+		 * I2C0 is the FocalTech FT3518 touch bus. Keep the vendor
+		 * touch child out of this stage; first prove the MT6873
+		 * controller, clocks and pins with a read-only bus probe.
+		 */
+		i2c@11f00000 {
+			compatible = "mediatek,mt6873-i2c",
+				     "mediatek,mt8192-i2c";
+			reg = <0 0x11f00000 0 0x1000>,
+			      <0 0x10217080 0 0x80>;
+			interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_n
+				  ATOM_MT6873_CLK_IMP_IIC_WRAP_N_AP_I2C0_CG_RO>,
+				 <&infracfg ATOM_MT6873_CLK_INFRA_AO_AP_DMA_CG>;
+			clock-names = "main", "dma";
+			clock-div = <3>;
+			clock-frequency = <400000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&atom_i2c0_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			touchscreen@38 {
+				compatible = "focaltech,ft3518";
+				reg = <0x38>;
+				interrupt-parent = <&pio>;
+				interrupts = <21 IRQ_TYPE_EDGE_FALLING>;
+				reset-gpios = <&pio 20 GPIO_ACTIVE_LOW>;
+				avdd-supply = <&mt6360_ldo2>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&atom_touch_pins>;
+				touchscreen-size-x = <1080>;
+				touchscreen-size-y = <2400>;
+			};
+		};
+
+		/*
+		 * I2C6 carries the display bias device at 0x3e. Keep the
+		 * vendor child out of this stage and expose the controller
+		 * to i2c-dev for a read-only register probe.
+		 */
+		i2c@11f01000 {
+			compatible = "mediatek,mt6873-i2c",
+				     "mediatek,mt8192-i2c";
+			reg = <0 0x11f01000 0 0x1000>,
+			      <0 0x10217580 0 0x80>;
+			interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_n
+				  ATOM_MT6873_CLK_IMP_IIC_WRAP_N_AP_I2C6_CG_RO>,
+				 <&infracfg ATOM_MT6873_CLK_INFRA_AO_I2C6_CG>;
+			clock-names = "main", "dma";
+			clock-div = <3>;
+			clock-frequency = <400000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&atom_i2c6_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+		};
 	};
 };
 
 /* The tested v36 stack uses the MT6873 clock provider, not MT8192 IDs. */
 &topckgen {
 	compatible = "mediatek,mt6873-topckgen", "syscon";
+	/*
+	 * clk-mt6873.c uses this first clock entry to reparent mfg_ref_sel
+	 * to the 26 MHz crystal after registering the provider. The driver
+	 * cannot use assigned-clocks on this node itself: clk-conf.c skips
+	 * assigned clocks whose provider is the node being probed.
+	 */
+	clocks = <&clk26m>;
 };
 
 &infracfg {
@@ -456,16 +709,62 @@
 };
 
 /*
- * These inherited MT8192 multimedia, camera, codec, SMI and IOMMU blocks
- * either request removed MT8192 power-domain indices or depend on MT8192
- * clock-provider data. None has verified MT6873 resources yet, so keep them
- * out of the live platform-device population until their MT6873 port is
+ * The inherited MT8192 node cannot supply the MT6873 AP_I2C0 gate.
+ * Reuse the upstream 0x11f02000 register area with MT6873 clock data.
+ */
+&imp_iic_wrap_n {
+	compatible = "mediatek,mt6873-imp_iic_wrap_n";
+	status = "okay";
+};
+
+/*
+ * These inherited MT8192 multimedia, camera, codec, IOMMU and unrelated LARB
+ * blocks either request removed MT8192 power-domain indices or depend on
+ * MT8192 clock-provider data. None has verified MT6873 resources yet, so keep
+ * them out of the live platform-device population until their MT6873 port is
  * reviewed. This also prevents deferred-probe timeouts from masking real
  * bring-up failures.
  */
 &audsys { status = "disabled"; };
 &afe { status = "disabled"; };
-&mfgcfg { status = "disabled"; };
+&mfgcfg {
+	compatible = "mediatek,mt6873-mfgcfg";
+	/*
+	 * mfg_pll_sel uses mfg_ref_sel as its parking parent while MFGPLL
+	 * changes rate. Keep that intermediate path on the 26 MHz crystal,
+	 * matching the vendor CLOCK_SUB switch.
+	 *
+	 * These properties cannot live on topckgen itself: clk-conf.c skips
+	 * assigned clocks whose provider is the node being probed, because
+	 * the provider is not registered yet. mfgcfg is a separate consumer
+	 * node, so its probe applies the parent after topckgen is available.
+	 */
+	clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_PLL>;
+	assigned-clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_REF>;
+	assigned-clock-parents = <&clk26m>;
+	status = "okay";
+};
+
+/*
+ * Probe the MT6875T GPU at the bootloader-selected 358 MHz MFG PLL rate.
+ * The BG3D gate is the GPU's actual clock consumer. Keep DVFS out of this
+ * stage: the upstream MFGPLL driver does not yet model the vendor post-divider
+ * or the MT6875T voltage table.
+ */
+&gpu {
+	compatible = "mediatek,mt6875-mali", "arm,mali-valhall-jm";
+	clocks = <&mfgcfg ATOM_MT6873_CLK_MFG_BG3D>;
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_MFG2>,
+			<&spm ATOM_MT6873_POWER_DOMAIN_MFG3>,
+			<&spm ATOM_MT6873_POWER_DOMAIN_MFG4>,
+			<&spm ATOM_MT6873_POWER_DOMAIN_MFG5>,
+			<&spm ATOM_MT6873_POWER_DOMAIN_MFG6>;
+	power-domain-names = "core0", "core1", "core2", "core3", "core4";
+	mali-supply = <&mt6315_7_vbuck1>;
+	operating-points-v2 = <&atom_gpu_opp_table>;
+	status = "okay";
+};
+
 /*
  * Probe only the reviewed MT6873 mutex consumer. This pulls the default-off
  * DIS power domain on through generic PM-domain attachment, but enables no
@@ -477,12 +776,116 @@
 	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
 	status = "okay";
 };
-&smi_common { status = "disabled"; };
-&larb0 { status = "disabled"; };
-&larb1 { status = "disabled"; };
-&ovl0 { status = "disabled"; };
-&ovl_2l0 { status = "disabled"; };
-&rdma0 { status = "disabled"; };
+
+/*
+ * Stage C0 probes only the reviewed MT6873 SMI common and display LARBs. No
+ * IOMMU master or traffic-bearing display consumer is enabled, so this does
+ * not exercise OVL/RDMA, address translation or pixel data.
+ */
+&smi_common {
+	compatible = "mediatek,mt6873-smi-common";
+	clocks = <&mmsys ATOM_MT6873_CLK_MM_SMI_COMMON>,
+		 <&mmsys ATOM_MT6873_CLK_MM_SMI_INFRA>,
+		 <&mmsys ATOM_MT6873_CLK_MM_SMI_GALS>,
+		 <&mmsys ATOM_MT6873_CLK_MM_SMI_GALS>;
+	clock-names = "apb", "smi", "gals0", "gals1";
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	status = "okay";
+};
+
+&larb0 {
+	compatible = "mediatek,mt6873-smi-larb";
+	clocks = <&clk26m>, <&clk26m>;
+	clock-names = "apb", "smi";
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	status = "okay";
+};
+
+&larb1 {
+	compatible = "mediatek,mt6873-smi-larb";
+	clocks = <&clk26m>, <&clk26m>;
+	clock-names = "apb", "smi";
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	status = "okay";
+};
+
+/*
+ * Stage C1 probes the single main MT6873 display IOMMU registered by current
+ * vendor kernels. The older vendor driver treats bank1-3 as additional
+ * fault/IRQ bases rather than independent translation page tables, so this
+ * stage intentionally uses the upstream one-bank model. No device has an
+ * iommus consumer yet.
+ */
+&iommu0 {
+	compatible = "mediatek,mt6873-m4u";
+	reg = <0 0x1401d000 0 0x1000>;
+	interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL_HIGH 0>;
+	clocks = <&mmsys ATOM_MT6873_CLK_MM_SMI_IOMMU>;
+	clock-names = "bclk";
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	mediatek,larbs = <&larb0>, <&larb1>;
+	#iommu-cells = <1>;
+	status = "okay";
+};
+
+/*
+ * Stage C2a probes the three OVL/RDMA components after their clocks, DIS
+ * power domain and IOMMU masters have been identified. The empty graph ports
+ * satisfy the current display bindings without declaring a live route. The
+ * MT6873 MMSYS node is not yet registered as a DRM component master, so these
+ * providers cannot start scanout in this stage.
+ */
+&ovl0 {
+	compatible = "mediatek,mt6873-disp-ovl",
+		     "mediatek,mt8192-disp-ovl";
+	clocks = <&mmsys ATOM_MT6873_CLK_MM_DISP_OVL0>;
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+		};
+
+		port@1 {
+			reg = <1>;
+		};
+	};
+};
+
+&ovl_2l0 {
+	compatible = "mediatek,mt6873-disp-ovl-2l",
+		     "mediatek,mt8192-disp-ovl-2l";
+	clocks = <&mmsys ATOM_MT6873_CLK_MM_DISP_OVL0_2L>;
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	status = "okay";
+};
+
+&rdma0 {
+	compatible = "mediatek,mt6873-disp-rdma",
+		     "mediatek,mt8183-disp-rdma";
+	clocks = <&mmsys ATOM_MT6873_CLK_MM_DISP_RDMA0>;
+	/* Vendor MT6873 RDMA data uses 3 KiB + 32 KiB of FIFO. */
+	mediatek,rdma-fifo-size = <35840>;
+	power-domains = <&spm ATOM_MT6873_POWER_DOMAIN_DIS>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+		};
+
+		port@1 {
+			reg = <1>;
+		};
+	};
+};
 &color0 { status = "disabled"; };
 &ccorr0 { status = "disabled"; };
 &aal0 { status = "disabled"; };
@@ -491,12 +894,11 @@
 &dither0 { status = "disabled"; };
 &ovl_2l2 { status = "disabled"; };
 &rdma4 { status = "disabled"; };
-&iommu0 { status = "disabled"; };
 &mipi_tx0 {
 	compatible = "mediatek,mt6873-mipi-tx";
 	clocks = <&clk26m>;
 	clock-output-names = "mipi_tx0_pll";
-	status = "disabled";
+	status = "okay";
 };
 &imgsys { status = "disabled"; };
 &larb9 { status = "disabled"; };
@@ -528,8 +930,8 @@
 /*
  * The inherited MT8192 SPM children use different DT indices and reference
  * MT8192-only clock providers. Remove every inherited top-level domain and
- * expose only the vendor-confirmed MT6873 CONN and DIS domains. Both remain
- * default-off; no display consumer is enabled in this stage.
+ * expose the vendor-confirmed MT6873-family CONN, MFG and DIS topology.
+ * All domains remain default-off until a consumer powers them.
  */
 &spm {
 	compatible = "mediatek,mt6873-power-controller";
@@ -543,6 +945,54 @@
 	atom_conn_power: power-domain@2 {
 		reg = <ATOM_MT6873_POWER_DOMAIN_CONN>;
 		#power-domain-cells = <0>;
+	};
+
+	/*
+	 * Vendor MT6873-family PG data makes MFG1 a child of MFG0 and
+	 * MFG2..MFG6 children of MFG1. They stay default-off: exposing the
+	 * topology does not power the GPU or enable its regulator.
+	 */
+	atom_mfg0_power: power-domain@3 {
+		reg = <ATOM_MT6873_POWER_DOMAIN_MFG0>;
+		clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_MFG_PLL>;
+		clock-names = "mfg";
+		domain-supply = <&mt6315_7_vbuck1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#power-domain-cells = <1>;
+
+		atom_mfg1_power: power-domain@4 {
+			reg = <ATOM_MT6873_POWER_DOMAIN_MFG1>;
+			domain-supply = <&mt6359_vsram_others_ldo_reg>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			#power-domain-cells = <1>;
+
+			atom_mfg2_power: power-domain@5 {
+				reg = <ATOM_MT6873_POWER_DOMAIN_MFG2>;
+				#power-domain-cells = <0>;
+			};
+
+			atom_mfg3_power: power-domain@6 {
+				reg = <ATOM_MT6873_POWER_DOMAIN_MFG3>;
+				#power-domain-cells = <0>;
+			};
+
+			atom_mfg4_power: power-domain@7 {
+				reg = <ATOM_MT6873_POWER_DOMAIN_MFG4>;
+				#power-domain-cells = <0>;
+			};
+
+			atom_mfg5_power: power-domain@8 {
+				reg = <ATOM_MT6873_POWER_DOMAIN_MFG5>;
+				#power-domain-cells = <0>;
+			};
+
+			atom_mfg6_power: power-domain@9 {
+				reg = <ATOM_MT6873_POWER_DOMAIN_MFG6>;
+				#power-domain-cells = <0>;
+			};
+		};
 	};
 
 	atom_disp_power: power-domain@17 {
@@ -565,6 +1015,33 @@
 		pins-bus {
 			pinmux = <ATOM_MT6873_PINMUX_GPIO202_SCL5
 				  ATOM_MT6873_PINMUX_GPIO203_SDA5>;
+		};
+	};
+
+	atom_i2c0_pins: mainline-i2c0-pins {
+		pins-bus {
+			pinmux = <ATOM_MT6873_PINMUX_GPIO204_SCL0
+				  ATOM_MT6873_PINMUX_GPIO205_SDA0>;
+		};
+	};
+
+	atom_i2c6_pins: mainline-i2c6-pins {
+		pins-bus {
+			pinmux = <ATOM_MT6873_PINMUX_GPIO200_SCL6
+				  ATOM_MT6873_PINMUX_GPIO201_SDA6>;
+		};
+	};
+
+	atom_touch_pins: mainline-touch-pins {
+		pins-int {
+			pinmux = <ATOM_MT6873_PINMUX_GPIO21_GPIO>;
+			bias-pull-up;
+			input-enable;
+		};
+
+		pins-reset {
+			pinmux = <ATOM_MT6873_PINMUX_GPIO20_GPIO>;
+			bias-pull-up;
 		};
 	};
 
@@ -603,6 +1080,11 @@
 		interrupt-controller;
 		#interrupt-cells = <2>;
 
+		pmic_adc: adc {
+			compatible = "mediatek,mt6359-auxadc";
+			#io-channel-cells = <1>;
+		};
+
 		regulators {
 			compatible = "mediatek,mt6359-regulator";
 
@@ -618,6 +1100,225 @@
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
 				regulator-enable-ramp-delay = <240>;
+			};
+
+			mt6359_vsram_others_ldo_reg: ldo_vsram_others {
+				regulator-name = "vsram_others";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <1293750>;
+				regulator-enable-ramp-delay = <240>;
+			};
+		};
+
+		rtc {
+			compatible = "mediatek,mt6358-rtc";
+		};
+
+		keys {
+			compatible = "mediatek,mt6359-keys";
+
+			power {
+				linux,keycodes = <KEY_POWER>;
+				wakeup-source;
+			};
+		};
+	};
+};
+
+/*
+ * Mainline battery description. The vendor dtbo has its own /battery node;
+ * use a different node name so the two descriptions do not collide.
+ */
+&{/} {
+	battery_profile: battery_profile {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion";
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4450000>;
+		charge-full-design-microamp-hours = <4520000>;
+		constant-charge-current-max-microamp = <2000000>;
+		constant-charge-voltage-max-microvolt = <4450000>;
+	};
+
+	mainline_battery: mainline_battery {
+		compatible = "adc-battery";
+		/* MT6360 ADC channels: VBAT=4, IBAT=6. */
+		io-channels = <&mt6360_adc 4>, <&mt6360_adc 6>,
+			      <&pmic_adc MT6359_AUXADC_BAT_TEMP>;
+		io-channel-names = "voltage", "current", "temperature";
+		monitored-battery = <&battery_profile>;
+		power-supplies = <&mt6360_charger>;
+		iio-values-are-micro;
+	};
+};
+
+/*
+ * Attach the inherited MT8192 CPU nodes to the MT6873 MCU muxes and the
+ * reviewed DVFS tables. clk26m is the intermediate parent used while the
+ * ARM PLL relocks. cpu0-3 are Cortex-A55 on Vproc1 (vbuck1); cpu4-7 are
+ * Cortex-A76 on Vproc2 (vbuck3). The rail mapping is inferred from the
+ * observed boot voltage and must be confirmed on hardware.
+ */
+&cpu0 {
+	clocks = <&mcusys 0>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster0_opp>;
+	cpu-supply = <&mt6315_6_vbuck1>;
+};
+
+&cpu1 {
+	clocks = <&mcusys 0>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster0_opp>;
+	cpu-supply = <&mt6315_6_vbuck1>;
+};
+
+&cpu2 {
+	clocks = <&mcusys 0>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster0_opp>;
+	cpu-supply = <&mt6315_6_vbuck1>;
+};
+
+&cpu3 {
+	clocks = <&mcusys 0>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster0_opp>;
+	cpu-supply = <&mt6315_6_vbuck1>;
+};
+
+&cpu4 {
+	clocks = <&mcusys 1>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster1_opp>;
+	cpu-supply = <&mt6315_6_vbuck3>;
+	/* share one frequency domain: the CSRAM window holds a single
+	 * PERF_STATE register, and a second region request fails with EBUSY */
+	performance-domains = <&performance 0>;
+};
+
+&cpu5 {
+	clocks = <&mcusys 1>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster1_opp>;
+	cpu-supply = <&mt6315_6_vbuck3>;
+	/* share one frequency domain: the CSRAM window holds a single
+	 * PERF_STATE register, and a second region request fails with EBUSY */
+	performance-domains = <&performance 0>;
+};
+
+&cpu6 {
+	clocks = <&mcusys 1>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster1_opp>;
+	cpu-supply = <&mt6315_6_vbuck3>;
+	/* share one frequency domain: the CSRAM window holds a single
+	 * PERF_STATE register, and a second region request fails with EBUSY */
+	performance-domains = <&performance 0>;
+};
+
+&cpu7 {
+	clocks = <&mcusys 1>, <&clk26m>;
+	clock-names = "cpu", "intermediate";
+	operating-points-v2 = <&cluster1_opp>;
+	cpu-supply = <&mt6315_6_vbuck3>;
+	/* share one frequency domain: the CSRAM window holds a single
+	 * PERF_STATE register, and a second region request fails with EBUSY */
+	performance-domains = <&performance 0>;
+};
+
+/*
+ * The MT6873-family SPMI controller is present in the vendor atom DT.
+ * Its inherited assigned-clock properties use MT8192-only ULPOSC mux IDs.
+ * The vendor clock state selects clk26m for spmi_mst_sel, so pin that
+ * verified 26 MHz parent explicitly and describe the PMIC/SPMI inputs here.
+ */
+/*
+ * mt8192.dtsi (which this board DTS bases on) declares
+ * performance-controller@11bc10 with compatible "mediatek,cpufreq-hw"
+ * and two register windows, 0x11bc10+0x120 and 0x11bd30+0x120.
+ * Those windows sit inside the MT6873 DVFS CSRAM at 0x11bc00+0x1400,
+ * which is the table and mailbox area the CPUSYS firmware reads.
+ * With the hardware cpufreq driver built in it matched that inherited
+ * node, took the first window, failed to claim the second, and then
+ * raised CPU frequency without the matching voltage step: the panel
+ * went garbled and the board reset.  This SoC has no such controller;
+ * turn the inherited node off until a driver that understands the real
+ * register layout is written.
+ */
+&performance {
+	/*
+	 * Keep this disabled.  mt8192.dtsi declares a "mediatek,cpufreq-hw"
+	 * controller here, but MT6873 has no such hardware block: the vendor
+	 * DT contains no cpufreq-hw node at all, and reading a frequency LUT
+	 * from either 0x11bc10 or 0x11bc00 returns garbage (496000 200000
+	 * 1000 3636000 ... / 110000 3123000 3993000 ...).  Worse, the driver
+	 * writes PERF_STATE at base+0x88, which lands inside the 0x11bc00
+	 * CSRAM block the bootloader uses for its DVFS tables: that
+	 * corrupted them and the panel stayed dark (DSI prepare failed,
+	 * "sending dcs data 11 failed: -62").
+	 *
+	 * CPU frequency is driven through DVFSRC instead; see dvfsrc@10012000.
+	 */
+	status = "disabled";
+};
+
+&spmi {
+	clocks = <&infracfg ATOM_MT6873_CLK_INFRA_AO_PMIC_CG_AP>,
+		 <&infracfg ATOM_MT6873_CLK_INFRA_AO_PMIC_CG_TMR>,
+		 <&topckgen ATOM_MT6873_CLK_TOP_MUX_SPMI_MST>;
+	clock-names = "pmif_sys_ck", "pmif_tmr_ck",
+		      "spmimst_clk_mux";
+	assigned-clocks = <&topckgen ATOM_MT6873_CLK_TOP_MUX_SPMI_MST>;
+	assigned-clock-parents = <&clk26m>;
+
+	#address-cells = <2>;
+	#size-cells = <0>;
+
+	/*
+	 * MT6315 exposes two SPMI instances.  Address 7 is Vgpu; address 6
+	 * carries the two CPU rails the vendor DT names proc1 and proc2.
+	 * The stock kernel drives them from its private "mediatek,mt-cpufreq"
+	 * driver, which is not in mainline.  Describe the rails so a mainline
+	 * consumer (cpufreq-dt with an OPP table, or a ported driver) can
+	 * reference them; nothing enables them until that consumer exists,
+	 * which is how Vgpu is already described.
+	 */
+	mt6315_6: pmic@6 {
+		compatible = "mediatek,mt6315-regulator";
+		reg = <0x6 SPMI_USID>;
+
+		regulators {
+			mt6315_6_vbuck1: vbuck1 {
+				regulator-name = "Vproc1";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <300000>;
+				regulator-max-microvolt = <1193750>;
+				regulator-enable-ramp-delay = <256>;
+			};
+
+			mt6315_6_vbuck3: vbuck3 {
+				regulator-name = "Vproc2";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <300000>;
+				regulator-max-microvolt = <1193750>;
+				regulator-enable-ramp-delay = <256>;
+			};
+		};
+	};
+
+	mt6315_7: pmic@7 {
+		compatible = "mediatek,mt6315-regulator";
+		reg = <0x7 SPMI_USID>;
+
+		regulators {
+			mt6315_7_vbuck1: vbuck1 {
+				regulator-name = "Vgpu";
+				regulator-min-microvolt = <300000>;
+				regulator-max-microvolt = <1193750>;
+				regulator-enable-ramp-delay = <256>;
 			};
 		};
 	};
@@ -667,3 +1368,148 @@
 	/delete-property/ resets;
 	status = "disabled";
 };
+
+/*
+ * Vendor DVFS nodes required by the LK bootloader.
+ *
+ * The stock MT6873 LK parses "mediatek,mt6873-dvfsp" from the device tree
+ * it is handed, and only then programs the cpuhvfs/DVFS tables that live in
+ * the 0x11bc00 shared window and sets the CPU clocks.  Without this node the
+ * bootloader skips the whole DVFS bring-up and the kernel comes up with the
+ * CPUs on the 26 MHz oscillator.  The tables below are the vendor ones
+ * (L/B/CCI cluster frequency-voltage-divider maps).
+ */
+&{/} {
+
+	mcupm: mcupm@0C540000 {
+		compatible = "mediatek,mcupm";
+		reg = <0x00 0xc540000 0x00 0x22000
+		       0x00 0xc55fb00 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55fba0 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55fc40 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55fce0 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55fd80 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55fe20 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55fec0 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04
+		       0x00 0xc55ff60 0x00 0xa0
+		       0x00 0xc562004 0x00 0x04
+		       0x00 0xc560074 0x00 0x04
+		       0x00 0xc562000 0x00 0x04
+		       0x00 0xc560078 0x00 0x04>;
+		reg-names = "mcupm_base",
+			    "mbox0_base", "mbox0_set", "mbox0_clr", "mbox0_send", "mbox0_recv",
+			    "mbox1_base", "mbox1_set", "mbox1_clr", "mbox1_send", "mbox1_recv",
+			    "mbox2_base", "mbox2_set", "mbox2_clr", "mbox2_send", "mbox2_recv",
+			    "mbox3_base", "mbox3_set", "mbox3_clr", "mbox3_send", "mbox3_recv",
+			    "mbox4_base", "mbox4_set", "mbox4_clr", "mbox4_send", "mbox4_recv",
+			    "mbox5_base", "mbox5_set", "mbox5_clr", "mbox5_send", "mbox5_recv",
+			    "mbox6_base", "mbox6_set", "mbox6_clr", "mbox6_send", "mbox6_recv",
+			    "mbox7_base", "mbox7_set", "mbox7_clr", "mbox7_send", "mbox7_recv";
+		interrupt-names = "mbox0", "mbox1", "mbox2", "mbox3",
+				  "mbox4", "mbox5", "mbox6", "mbox7";
+		interrupts = <0x00 0x21 0x04
+			      0x00 0x22 0x04
+			      0x00 0x23 0x04
+			      0x00 0x24 0x04
+			      0x00 0x25 0x04
+			      0x00 0x26 0x04
+			      0x00 0x27 0x04
+			      0x00 0x28 0x04>;
+	};
+
+	/*
+	 * DVFSRC: the AP-side request mailbox the CPUSYS firmware polls.
+	 *
+	 * Deliberately NOT "mediatek,mt6873-dvfsrc": the mainline mtk-dvfsrc
+	 * driver issues MTK_SIP_DVFSRC_INIT/START through ARM SMC, and this
+	 * board's ATF answers -2 (ENOENT) for both:
+	 *   mtk-dvfsrc 10012000.dvfsrc: error -EINVAL: DVFSRC init failed:
+	 *   18446744073709551614   (== 0xFFFFFFFFFFFFFFFE == -2)
+	 * The vendor helio-dvfsrc driver on this very board does not use SMC
+	 * at all: it reads BASIC_CONTROL straight from MMIO (0x6698054b) and
+	 * raises requests by writing SW_REQ.  So bind our own MMIO-only probe.
+	 * Registers are the MT6893-compatible layout (SW_REQ 0x0c with the
+	 * VCORE field in bits[6:4], VCORE mailbox 0x6c, level/target pair
+	 * 0xd44/0xd48), which the vendor mtk_dvfsrc_reg_v2.h confirms for
+	 * MT6873 as well.
+	 *
+	 * Note: no mt_cpufreq node here.  Adding it made the bootloader drive
+	 * the CPU clock rails itself and the panel never came up (IOMMU
+	 * faults, DSI prepare failure).
+	 */
+	dvfsrc: dvfsrc@10012000 {
+		compatible = "mediatek,mt6873-dvfsrc-probe";
+		reg = <0x00 0x10012000 0x00 0x1000
+		       0x00 0x10006000 0x00 0x1000>;
+		interrupts = <0x00 0xf9 0x04>;
+	};
+
+	cpupm_sysram: cpupm-sysram@0011b000 {
+	compatible = "mediatek,cpupm-sysram";
+	reg = <0x00 0x11b000 0x00 0x500>;
+	};
+
+	dvfsp_gen: dvfsp@10227000 {
+	compatible = "mediatek,dvfsp";
+	reg = <0x00 0x10227000 0x00 0x1000>;
+	};
+
+	dvfsp: dvfsp@0011bc00 {
+	compatible = "mediatek,mt6873-dvfsp";
+	reg = <0x00 0x11bc00 0x00 0x1400
+	       0x00 0x11bc00 0x00 0x1400>;
+	state = <0x01>;
+	imax_state = <0x02>;
+	change_flag = <0x00>;
+	little-rise-time = <0x3e8>;
+	little-down-time = <0x2ee>;
+	big-rise-time = <0x3e8>;
+	big-down-time = <0x2ee>;
+	L-table = <0x7d0 0x60 0x01 0x01 0x78d 0x5c 0x01 0x01 0x74a 0x58 0x01 0x01
+		   0x708 0x53 0x01 0x01 0x6c5 0x50 0x01 0x01 0x682 0x4b 0x01 0x01
+		   0x60c 0x47 0x01 0x01 0x5c3 0x42 0x02 0x01 0x55f 0x40 0x02 0x01
+		   0x4fb 0x3a 0x02 0x01 0x497 0x36 0x02 0x01 0x433 0x31 0x02 0x01
+		   0x3e7 0x2e 0x02 0x01 0x39d 0x2b 0x02 0x01 0x352 0x28 0x02 0x01
+		   0x306 0x26 0x02 0x01>;
+	B-table = <0x898 0x64 0x01 0x01 0x855 0x60 0x01 0x01 0x812 0x5c 0x01 0x01
+		   0x7d0 0x58 0x01 0x01 0x78d 0x54 0x01 0x01 0x74a 0x50 0x01 0x01
+		   0x708 0x4b 0x01 0x01 0x673 0x46 0x01 0x01 0x5df 0x40 0x01 0x01
+		   0x586 0x3d 0x02 0x01 0x50f 0x39 0x02 0x01 0x498 0x35 0x02 0x01
+		   0x43f 0x31 0x02 0x01 0x3e6 0x2e 0x02 0x01 0x38d 0x2b 0x02 0x01
+		   0x352 0x28 0x02 0x01>;
+	CCI-table = <0x578 0x60 0x02 0x01 0x549 0x5c 0x02 0x01 0x51a 0x58 0x02 0x01
+		    0x4ec 0x54 0x02 0x01 0x4a6 0x4e 0x02 0x01 0x483 0x4b 0x02 0x01
+		    0x460 0x47 0x02 0x01 0x3d8 0x40 0x02 0x01 0x395 0x3e 0x02 0x01
+		    0x33b 0x3a 0x02 0x01 0x2e1 0x36 0x02 0x02 0x29d 0x33 0x02 0x02
+		    0x243 0x2f 0x02 0x02 0x200 0x2c 0x02 0x02 0x1bd 0x29 0x02 0x02
+		    0x190 0x26 0x02 0x02>;
+	};
+	};

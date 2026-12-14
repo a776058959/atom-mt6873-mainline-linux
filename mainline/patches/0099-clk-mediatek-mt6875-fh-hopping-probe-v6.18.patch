@@ -1,0 +1,570 @@
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index e0b7976..944d0f0 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -1139,3 +1139,11 @@ config COMMON_CLK_MT8516_AUDSYS
+ 	  This driver supports MediaTek MT8516 audsys clocks.
+ 
+ endmenu
++
++config MT6875_FH_PROBE
++	bool "MT6875 FH hopping debugfs probe"
++	depends on OF && DEBUG_FS
++	help
++	  Manual FHCTL frequency hopping validation for MT6875 CPU PLLs via
++	  /sys/kernel/debug/mt6875_fh/{hop,rw,cntfrq,ckdiv}.  This is a bring-up
++	  aid, not a cpufreq driver.
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index d8736a0..cb9d98b 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -172,3 +172,4 @@ obj-$(CONFIG_COMMON_CLK_MT8365_VDEC) += clk-mt8365-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT8365_VENC) += clk-mt8365-venc.o
+ obj-$(CONFIG_COMMON_CLK_MT8516) += clk-mt8516-apmixedsys.o clk-mt8516.o
+ obj-$(CONFIG_COMMON_CLK_MT8516_AUDSYS) += clk-mt8516-aud.o
++obj-$(CONFIG_MT6875_FH_PROBE)	+= clk-mt6875-fh-probe.o
+\ No newline at end of file
+diff --git a/drivers/clk/mediatek/clk-mt6875-fh-probe.c b/drivers/clk/mediatek/clk-mt6875-fh-probe.c
+new file mode 100644
+index 0000000..839df72
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6875-fh-probe.c
+@@ -0,0 +1,538 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6875 FHCTL manual hopping probe + field diagnostics.
++ *
++ * The CPU PLLs of MT6875 (same silicon as MT8192) are fractional-harmonics
++ * PLLs: writing the PCW bits of ARMPLL_CON1 only changes a shadow value, the
++ * PLL itself does not move.  A real frequency change needs the FHCTL block to
++ * own the PLL for a moment:
++ *
++ *   1. sync the current PCW into FHCTLn_DDS
++ *   2. enable DVFS mode + hopping control in FHCTLn_CFG
++ *   3. hand PLL ownership over to FHCTL (FHCTL_HP_EN bit)
++ *   4. write the requested DDS to FHCTLn_DVFS with the trigger bit
++ *   5. wait for FHCTLn_MON to report the new DDS
++ *   6. write the observed DDS back into ARMPLL_CON1 with the PCWCHG bit
++ *   7. hand ownership back to APMIXED
++ *
++ * The target frequency is selected with the module parameter "fh_freq"
++ * (kHz, 0 = leave the PLL alone) so that no extra userspace interface is
++ * needed to exercise the sequence.
++ *
++ * Field-diagnostic debugfs nodes:
++ *   rw     - echo "0xADDR [0xVALUE]": writel/readl an aligned phys address
++ *   cntfrq - read cntfrq_el0 / cntvct_el0 / cntpct_el0 from the calling CPU
++ *   ckdiv  - decode CKDIV1 LL/L/CCI registers incl. the suspected bit16
++ */
++#include <linux/bitops.h>
++#include <linux/ctype.h>
++#include <linux/debugfs.h>
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include <asm/barrier.h>
++
++#define FHCTL_PHYS	0x1000ce00UL
++#define FHCTL_SIZE	0x200
++#define APMIXED_PHYS	0x1000c000UL
++#define APMIXED_SIZE	0x1000
++
++/* FHCTL global registers (fhctl v2 layout) */
++#define FH_HP_EN	0x00
++#define FH_CLK_CON	0x08
++#define FH_RST_CON	0x0c
++#define FH_SLOPE0	0x10
++#define FH_SLOPE1	0x14
++
++/* per-PLL registers, relative to the PLL's fhx offset */
++#define FHX_CFG		0x00
++#define FHX_UPDNLMT	0x04
++#define FHX_DDS		0x08
++#define FHX_DVFS	0x0c
++#define FHX_MON		0x10
++
++#define DDS_MASK	((u32)GENMASK(21, 0))
++#define SFSTRX_EN	BIT(2)
++#define FHCTLX_EN	BIT(0)
++#define TGL_ORG		BIT(31)
++#define DVFS_TRI	BIT(31)
++#define PCWCHG		BIT(31)
++#define SLOPE_VAL	0x6003c97
++
++#define PD_MASK		((u32)GENMASK(26, 24))
++#define PD_SHIFT	24
++
++/* CKDIV1 (MP0/MP1/BUS PLL divider) - from vendor mtk_cpufreq_platform.c */
++#define CKDIV1_LL_CFG	0x0c53a2a0UL
++#define CKDIV1_L_CFG	0x0c53a2a4UL
++#define CKDIV1_CCI_CFG	0x0c53a2e0UL
++
++#define CKDIV_MUX_MASK	((u32)GENMASK(10, 9))
++#define CKDIV_MUX_ARMPLL	1
++#define CKDIV_SEL_MASK	((u32)GENMASK(21, 17))
++#define CKDIV_SEL_DIV1	8
++
++/* Safe physical windows for the ad-hoc register accessor. */
++#define RW_PHYS_MIN_1	0x0c000000UL
++#define RW_PHYS_MAX_1	0x12000000UL
++#define RW_PHYS_MIN_2	0x10000000UL
++#define RW_PHYS_MAX_2	0x11000000UL
++
++struct fh_pll {
++	const char *name;
++	u8 fh_id;		/* indexes BIT() in HP_EN / CLK_CON / RST_CON */
++	u32 fhx;		/* FHCTL offset of this PLL's register block */
++	u32 con1;		/* APMIXED offset of the PLL's CON1 register */
++	unsigned long ckdiv_phys;
++};
++
++static const struct fh_pll fh_plls[] = {
++	{ "ll",  0, 0x3c, 0x20c, CKDIV1_LL_CFG  },
++	{ "bl",  1, 0x50, 0x21c, CKDIV1_L_CFG   },
++	{ "cci", 5, 0xa0, 0x25c, CKDIV1_CCI_CFG },
++};
++
++static void __iomem *fhctl_base;
++static void __iomem *apmixed_base;
++static void __iomem *ckdiv_base[ARRAY_SIZE(fh_plls)];
++
++static unsigned int fh_freq;
++module_param(fh_freq, uint, 0644);
++MODULE_PARM_DESC(fh_freq, "Target CPU frequency in kHz (0 = keep current)");
++
++static unsigned int fh_pll_id;
++module_param(fh_pll_id, uint, 0644);
++MODULE_PARM_DESC(fh_pll_id, "PLL to hop: 0 = ARMPLL_LL, 1 = ARMPLL_BL, 2 = CCIPLL");
++
++/*
++ * dds = freq_MHz * postdiv * 16384 / 26, matching the vendor
++ * _cpu_dds_calc(): ((khz / 1000) << 14) / 26
++ */
++static u32 calc_dds(unsigned int freq_khz, unsigned int posdiv)
++{
++	u64 v = (u64)freq_khz * posdiv * 16384ULL;
++
++	return (u32)(v / 26000ULL);
++}
++
++/*
++ * Pick the post divider so that the VCO stays in a usable range.  The vendor
++ * OPP tables use posdiv 1 for the top frequencies, 2 for the middle and 4 for
++ * the lowest ones.
++ */
++static void pick_posdiv(unsigned int freq_khz, unsigned int *posdiv, u32 *bits)
++{
++	if (freq_khz >= 1500000) {
++		*posdiv = 1;
++		*bits = 0;
++	} else if (freq_khz >= 750000) {
++		*posdiv = 2;
++		*bits = 1;
++	} else {
++		*posdiv = 4;
++		*bits = 2;
++	}
++}
++
++static void dump_state(const char *tag, const struct fh_pll *p)
++{
++	void __iomem *fhx = fhctl_base + p->fhx;
++	u32 con1 = readl(apmixed_base + p->con1);
++
++	pr_info("mt6875_fh: %s %s: HP_EN=0x%08x CFG=0x%08x UPDNLMT=0x%08x DDS=0x%08x DVFS=0x%08x MON=0x%08x CON1=0x%08x (dds=0x%x pd=%u) CKDIV1=0x%08x\n",
++		tag, p->name,
++		readl(fhctl_base + FH_HP_EN),
++		readl(fhx + FHX_CFG), readl(fhx + FHX_UPDNLMT),
++		readl(fhx + FHX_DDS), readl(fhx + FHX_DVFS),
++		readl(fhx + FHX_MON),
++		con1, con1 & DDS_MASK, (con1 >> PD_SHIFT) & 0x7,
++		readl(ckdiv_base[p - fh_plls]));
++}
++
++static void set_ckdiv(const struct fh_pll *p)
++{
++	void __iomem *r = ckdiv_base[p - fh_plls];
++	u32 v = readl(r);
++
++	/* mux -> ARMPLL, divider -> /1 */
++	v &= ~(CKDIV_MUX_MASK | CKDIV_SEL_MASK);
++	v |= CKDIV_MUX_ARMPLL << 9;
++	v |= CKDIV_SEL_DIV1 << 17;
++	writel(v, r);
++	mb();
++	dsb(sy);
++}
++
++static int do_hop(const struct fh_pll *p, unsigned int freq_khz)
++{
++	void __iomem *fhx = fhctl_base + p->fhx;
++	void __iomem *cfg = fhx + FHX_CFG;
++	void __iomem *dds = fhx + FHX_DDS;
++	void __iomem *dvfs = fhx + FHX_DVFS;
++	void __iomem *mon = fhx + FHX_MON;
++	void __iomem *con1 = apmixed_base + p->con1;
++	unsigned int posdiv;
++	u32 bits, target_dds, v;
++	int ret;
++
++	pick_posdiv(freq_khz, &posdiv, &bits);
++	target_dds = calc_dds(freq_khz, posdiv);
++
++	dump_state("before", p);
++
++	/* post divider first, keeping the PCW bits untouched */
++	v = readl(con1);
++	v &= ~PD_MASK;
++	v |= bits << PD_SHIFT;
++	writel(v, con1);
++	mb();
++	dsb(sy);
++
++	/* 1. sync the current PCW into FHCTL DDS */
++	writel((readl(con1) & DDS_MASK) | TGL_ORG, dds);
++	mb();
++	dsb(sy);
++
++	/* 2. enable DVFS mode and hopping control */
++	writel(readl(cfg) | SFSTRX_EN, cfg);
++	mb();
++	dsb(sy);
++	writel(readl(cfg) | FHCTLX_EN, cfg);
++	mb();
++	dsb(sy);
++
++	/* 3. slope */
++	writel(SLOPE_VAL, fhctl_base + FH_SLOPE0);
++	writel(SLOPE_VAL, fhctl_base + FH_SLOPE1);
++	mb();
++	dsb(sy);
++
++	/* 4. hand the PLL over to FHCTL */
++	writel(readl(fhctl_base + FH_HP_EN) | BIT(p->fh_id),
++	       fhctl_base + FH_HP_EN);
++	mb();
++	dsb(sy);
++
++	/* 5. trigger the DVFS request and wait for the new DDS */
++	writel(target_dds | DVFS_TRI, dvfs);
++	mb();
++	dsb(sy);
++	ret = readl_poll_timeout_atomic(mon, v, (v & DDS_MASK) == target_dds,
++				       10, 1000);
++
++	/* 6. write the observed DDS back with the PCW change bit */
++	v = readl(con1) & ~DDS_MASK;
++	v |= (readl(mon) & DDS_MASK) | PCWCHG;
++	writel(v, con1);
++	mb();
++	dsb(sy);
++
++	/* 7. hand the PLL back to APMIXED */
++	writel(readl(fhctl_base + FH_HP_EN) & ~BIT(p->fh_id),
++	       fhctl_base + FH_HP_EN);
++	mb();
++	dsb(sy);
++
++	dump_state("after", p);
++	pr_info("mt6875_fh: %s freq=%u posdiv=%u target_dds=0x%x ret=%d\n",
++		p->name, freq_khz, posdiv, target_dds, ret);
++	return ret;
++}
++
++/*
++ * debugfs interface so that several frequencies can be tried without a
++ * reboot:  echo "ll 500000" > /sys/kernel/debug/mt6875_fh/hop
++ */
++static struct dentry *fh_dir;
++
++static ssize_t hop_write(struct file *file, const char __user *ubuf,
++			 size_t count, loff_t *ppos)
++{
++	char buf[64];
++	const struct fh_pll *p = NULL;
++	unsigned int freq;
++	int i, n;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	for (i = 0; i < ARRAY_SIZE(fh_plls); i++) {
++		if (!strncasecmp(buf, fh_plls[i].name,
++				 strlen(fh_plls[i].name))) {
++			p = &fh_plls[i];
++			break;
++		}
++	}
++	if (!p)
++		return -EINVAL;
++
++	n = sscanf(buf, "%*s %u", &freq);
++	if (n != 1 || !freq)
++		return -EINVAL;
++
++	set_ckdiv(p);
++	if (do_hop(p, freq))
++		return -ETIMEDOUT;
++
++	return count;
++}
++
++/* ---- field diagnostics: generic physical register rw ------------------ */
++static bool rw_addr_allowed(unsigned long long addr)
++{
++	if (addr & 0x3ULL)
++		return false;
++	if (addr >= RW_PHYS_MIN_1 && addr <= RW_PHYS_MAX_1)
++		return true;
++	if (addr >= RW_PHYS_MIN_2 && addr <= RW_PHYS_MAX_2)
++		return true;
++	return false;
++}
++
++/* echo "0x0c53a2a0"           -> readl and log
++ * echo "0x0c53a2a0 0x00110aff" -> writel and log
++ * kstrtoull(..., 0, ...) accepts both 0x-hex and plain decimal.
++ */
++static ssize_t rw_write(struct file *file, const char __user *ubuf,
++			size_t count, loff_t *ppos)
++{
++	char buf[128];
++	char *p, *tok;
++	unsigned long long addr, val = 0;
++	void __iomem *base;
++	bool is_write = false;
++	int ret;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	p = buf;
++	while (*p && isspace((unsigned char)*p))
++		p++;
++	tok = p;
++	while (*p && !isspace((unsigned char)*p))
++		p++;
++	if (*p) {
++		*p = '\0';
++		p++;
++		while (*p && isspace((unsigned char)*p))
++			p++;
++	}
++
++	ret = kstrtoull(tok, 0, &addr);
++	if (ret || !rw_addr_allowed(addr))
++		return -EINVAL;
++
++	if (*p) {
++		ret = kstrtoull(p, 0, &val);
++		if (ret)
++			return -EINVAL;
++		is_write = true;
++	}
++
++	base = ioremap((phys_addr_t)addr, 4);
++	if (!base)
++		return -ENOMEM;
++
++	if (is_write) {
++		writel((u32)val, base);
++		mb();
++		dsb(sy);
++		pr_info("mt6875_fh: rw write [0x%08llx] = 0x%08x\n",
++			addr, (u32)val);
++	} else {
++		val = readl(base);
++		pr_info("mt6875_fh: rw read  [0x%08llx] = 0x%08x\n",
++			addr, (u32)val);
++	}
++	iounmap(base);
++
++	return count;
++}
++
++/* ---- field diagnostics: ARM64 generic timers -------------------------- */
++static ssize_t cntfrq_read(struct file *file, char __user *ubuf,
++			   size_t count, loff_t *ppos)
++{
++	u64 cntfrq, cntvct, cntpct;
++	char buf[256];
++	int len;
++
++	asm volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
++	asm volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
++	asm volatile("mrs %0, cntpct_el0" : "=r"(cntpct));
++
++	len = snprintf(buf, sizeof(buf),
++		       "cntfrq_el0 = %llu Hz\ncntvct_el0 = %llu\ncntpct_el0 = %llu\n",
++		       (unsigned long long)cntfrq,
++		       (unsigned long long)cntvct,
++		       (unsigned long long)cntpct);
++	pr_info("mt6875_fh: cntfrq=%llu cntvct=%llu cntpct=%llu\n",
++		(unsigned long long)cntfrq,
++		(unsigned long long)cntvct,
++		(unsigned long long)cntpct);
++
++	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
++}
++
++/* ---- field diagnostics: CKDIV1 bit-level decode ----------------------- */
++static ssize_t ckdiv_read(struct file *file, char __user *ubuf,
++			  size_t count, loff_t *ppos)
++{
++	static const char *const names[] = { "LL_CFG", "L_CFG", "CCI_CFG" };
++	static const unsigned long long addrs[] = {
++		CKDIV1_LL_CFG, CKDIV1_L_CFG, CKDIV1_CCI_CFG
++	};
++	char buf[512];
++	int len = 0;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(fh_plls); i++) {
++		u32 v = readl(ckdiv_base[i]);
++		int n;
++
++		n = snprintf(buf + len, sizeof(buf) - len,
++			"0x%08llx %-7s = 0x%08x mux(10:9)=%u bit16=%u clkdiv(21:17)=%u bit31=%u\n",
++			(unsigned long long)addrs[i], names[i], v,
++			(u32)((v & CKDIV_MUX_MASK) >> 9), (u32)((v >> 16) & 1u),
++			(u32)((v & CKDIV_SEL_MASK) >> 17), (u32)((v >> 31) & 1u));
++		if (n < 0)
++			break;
++		len += n;
++		if (len >= (int)sizeof(buf))
++			len = sizeof(buf) - 1;
++
++		pr_info("mt6875_fh: CKDIV %s = 0x%08x bit16=%u mux=%u clkdiv=%u\n",
++			names[i], v, (u32)((v >> 16) & 1u),
++			(u32)((v & CKDIV_MUX_MASK) >> 9),
++			(u32)((v & CKDIV_SEL_MASK) >> 17));
++	}
++
++	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
++}
++
++static const struct file_operations hop_fops = {
++	.owner = THIS_MODULE,
++	.write = hop_write,
++};
++
++static const struct file_operations rw_fops = {
++	.owner = THIS_MODULE,
++	.write = rw_write,
++};
++
++static const struct file_operations cntfrq_fops = {
++	.owner = THIS_MODULE,
++	.read = cntfrq_read,
++};
++
++static const struct file_operations ckdiv_fops = {
++	.owner = THIS_MODULE,
++	.read = ckdiv_read,
++};
++
++static int __init mt6875_fh_probe_init(void)
++{
++	const struct fh_pll *p;
++	int i;
++
++	fhctl_base = ioremap(FHCTL_PHYS, FHCTL_SIZE);
++	apmixed_base = ioremap(APMIXED_PHYS, APMIXED_SIZE);
++	if (!fhctl_base || !apmixed_base)
++		goto err_iounmap;
++
++	for (i = 0; i < ARRAY_SIZE(fh_plls); i++) {
++		ckdiv_base[i] = ioremap(fh_plls[i].ckdiv_phys, 4);
++		if (!ckdiv_base[i])
++			goto err_iounmap;
++	}
++
++	/* enable the FHCTL clocks and release the per-PLL reset */
++	writel(readl(fhctl_base + FH_CLK_CON) |
++	       BIT(fh_plls[0].fh_id) | BIT(fh_plls[1].fh_id) |
++	       BIT(fh_plls[2].fh_id), fhctl_base + FH_CLK_CON);
++	mb();
++	dsb(sy);
++	writel(readl(fhctl_base + FH_RST_CON) &
++	       ~(BIT(fh_plls[0].fh_id) | BIT(fh_plls[1].fh_id) |
++		 BIT(fh_plls[2].fh_id)), fhctl_base + FH_RST_CON);
++	mb();
++	dsb(sy);
++	writel(readl(fhctl_base + FH_RST_CON) |
++	       BIT(fh_plls[0].fh_id) | BIT(fh_plls[1].fh_id) |
++	       BIT(fh_plls[2].fh_id), fhctl_base + FH_RST_CON);
++	mb();
++	dsb(sy);
++
++	for (i = 0; i < ARRAY_SIZE(fh_plls); i++)
++		dump_state("init", &fh_plls[i]);
++
++	fh_dir = debugfs_create_dir("mt6875_fh", NULL);
++	if (!IS_ERR_OR_NULL(fh_dir)) {
++		debugfs_create_file("hop", 0200, fh_dir, NULL, &hop_fops);
++		debugfs_create_file("rw", 0600, fh_dir, NULL, &rw_fops);
++		debugfs_create_file("cntfrq", 0444, fh_dir, NULL, &cntfrq_fops);
++		debugfs_create_file("ckdiv", 0444, fh_dir, NULL, &ckdiv_fops);
++	}
++
++	if (fh_pll_id >= ARRAY_SIZE(fh_plls)) {
++		pr_info("mt6875_fh: no frequency change requested (fh_pll=%u fh_freq=%u)\n",
++			fh_pll_id, fh_freq);
++		return 0;
++	}
++
++	p = &fh_plls[fh_pll_id];
++	if (!fh_freq) {
++		pr_info("mt6875_fh: fh_freq is 0, keeping the current frequency\n");
++		return 0;
++	}
++
++	set_ckdiv(p);
++	do_hop(p, fh_freq);
++
++	return 0;
++
++err_iounmap:
++	for (i = 0; i < ARRAY_SIZE(fh_plls); i++)
++		if (ckdiv_base[i])
++			iounmap(ckdiv_base[i]);
++	if (apmixed_base)
++		iounmap(apmixed_base);
++	if (fhctl_base)
++		iounmap(fhctl_base);
++	return -ENOMEM;
++}
++module_init(mt6875_fh_probe_init);
++
++static void __exit mt6875_fh_probe_exit(void)
++{
++	int i;
++
++	debugfs_remove_recursive(fh_dir);
++	for (i = 0; i < ARRAY_SIZE(fh_plls); i++)
++		if (ckdiv_base[i])
++			iounmap(ckdiv_base[i]);
++	if (apmixed_base)
++		iounmap(apmixed_base);
++	if (fhctl_base)
++		iounmap(fhctl_base);
++}
++module_exit(mt6875_fh_probe_exit);
++
++MODULE_DESCRIPTION("MT6875 FHCTL manual hopping probe");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,35 @@
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c b/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
+index ddd6141..b4551d7 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e8fc01.c
+@@ -69,10 +69,14 @@ static int s6e8fc01_on(struct s6e8fc01 *ctx)
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+ 	int ret;
+ 
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x9f, 0xa5, 0xa5);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x11);
+ 	dev_info(&ctx->dsi->dev, "on: 0x11 err=%d\n", dsi_ctx.accum_err);
+ 	mipi_dsi_msleep(&dsi_ctx, 20);
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x9f, 0x5a, 0x5a);
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x9f, 0xa5, 0xa5);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x35, 0x00);
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x9f, 0x5a, 0x5a);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0xfc, 0x5a, 0x5a);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0xb0, 0x03, 0xed);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0xed, 0x40, 0x04, 0x08, 0xa8, 0x84,
+@@ -107,11 +111,13 @@ static int s6e8fc01_on(struct s6e8fc01 *ctx)
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0xb1, 0x80);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0xf0, 0xa5, 0xa5);
+ 	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x53, 0x20);
++	mipi_dsi_msleep(&dsi_ctx, 100);
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x9f, 0xa5, 0xa5);
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x29);
+ 	ret = s6e8fc01_write_brightness(ctx, ctx->backlight->props.brightness);
+ 	if (ret)
+ 		return ret;
+-	mipi_dsi_msleep(&dsi_ctx, 60);
+-	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x29);
++	S6E8FC01_WRITE_SEQ(dsi_ctx, 0x9f, 0x5a, 0x5a);
+ 
+ 	dev_info(&ctx->dsi->dev, "on: done err=%d\n", dsi_ctx.accum_err);
+ 	return dsi_ctx.accum_err;

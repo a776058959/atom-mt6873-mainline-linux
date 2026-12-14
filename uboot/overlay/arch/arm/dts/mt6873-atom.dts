@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Redmi 10X 5G (codename atom), SoC MT6873 / MT6875.
+ *
+ * The DRAM map is taken from the running system: physical memory starts at
+ * 0x40000000 and runs past the 4 GiB boundary up to 0x1bfffefff, so the upper
+ * bank has to be described separately.  Most of the holes between the banks
+ * are reserved by the secure world for OP-TEE, the SCP firmware and the
+ * modem, and are marked shared here so U-Boot does not hand them to Linux.
+ */
+
+/dts-v1/;
+
+#include <config.h>
+#include "mt6873.dtsi"
+
+/ {
+	model = "Xiaomi Redmi 10X 5G (atom)";
+	compatible = "xiaomi,atom", "mediatek,mt6873";
+
+	/*
+	 * LK reports 6 GiB of usable DRAM: the populated part of the lower bank
+	 * runs from 0x40000000 up to the boundary and continues to
+	 * 0x1bfffefff in the upper bank.  The DT the vendor ships only claims a
+	 * 2 GiB window and lets LK extend it at boot, so the real map has to be
+	 * spelled out here for U-Boot to see all of it.
+	 */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x80000000>,
+		      <0x1 0x00000000 0x0 0xbfffefff>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * The secure world owns a large part of the lower bank.  Keep it
+		 * out of the memory map U-Boot reports so Linux never allocates
+		 * over ATF, OP-TEE, the SCP firmware or the modem regions.
+		 */
+		/* ramoops lives just above the LK window at 0x4d010000 */
+		ramoops_reserved: ramoops@4d010000 {
+			no-map;
+			reg = <0 0x4d010000 0 0x000e0000>;
+		};
+
+		/* holes the secure world keeps inside the lower bank */
+		secmon_reserved: secmon@70000000 {
+			no-map;
+			reg = <0 0x70000000 0 0x0ff00000>;
+		};
+
+		/* matmap/sspm/scp SRAM window handed over by the bootloader */
+		sspm_reserved: sspm@0c540000 {
+			no-map;
+			reg = <0 0x10400000 0 0x00300000>;
+		};
+
+		/* U-Boot itself runs from the top of the lower bank, keep the
+		 * stack and the relocated image clear of the areas above. */
+		uboot_reserved: uboot@7fc00000 {
+			no-map;
+			reg = <0 0x7fc00000 0 0x00400000>;
+		};
+	};
+
+	chosen {
+		stdout-path = &uart0;
+	};
+};
+
+&watchdog {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * CDC-ACM console gadget.  U-Boot is now known to run all the way to
+ * run_main_loop (line 776), so enable the USB peripheral again: f_acm.c
+ * registers "usbacm" as a stdio device and the board env routes stdout there.
+ * force-vbus keeps the PHY powered without an external VBUS switch.
+ */
+&usb {
+	mediatek,force-vbus;
+	maximum-speed = "high-speed";
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&u3phy {
+	status = "okay";
+};

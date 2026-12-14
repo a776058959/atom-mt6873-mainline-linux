@@ -1,0 +1,20 @@
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index a905739..9a0be12 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -62,8 +62,14 @@ static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
+ 	if ((ret >= 0) && (irqsta & RTC_IRQ_STA_AL)) {
+ 		dev_info(&rtc->rtc_dev->dev, "alarm IRQ fired\n");
+ 		rtc_update_irq(rtc->rtc_dev, 1, RTC_IRQF | RTC_AF);
+-		irqen = irqsta & ~RTC_IRQ_EN_AL;
+ 		mutex_lock(&rtc->lock);
++		ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
++				  &irqen);
++		if (ret < 0) {
++			mutex_unlock(&rtc->lock);
++			return IRQ_NONE;
++		}
++		irqen &= ~RTC_IRQ_EN_AL;
+ 		if (regmap_write(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
+ 				 irqen) == 0)
+ 			mtk_rtc_write_trigger(rtc);

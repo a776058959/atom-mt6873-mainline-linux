@@ -1,0 +1,582 @@
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 22f10c8e..65f62bbd 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -1072,6 +1072,7 @@ dtb-$(CONFIG_ARCH_MEDIATEK) += \
+ 	mt7986b-emmc-rfb.dtb \
+ 	mt7988-rfb.dtb \
+ 	mt7988-sd-rfb.dtb \
++	mt6873-atom.dtb \
+ 	mt8183-pumpkin.dtb \
+ 	mt8366-genio-360-evk.dtb \
+ 	mt8371-genio-520-evk.dtb \
+diff --git a/arch/arm/dts/mt6873-atom.dts b/arch/arm/dts/mt6873-atom.dts
+new file mode 100644
+index 00000000..c0ac13ac
+--- /dev/null
++++ b/arch/arm/dts/mt6873-atom.dts
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-2.0 OR MIT
++/*
++ * Redmi 10X 5G (codename atom), SoC MT6873 / MT6875.
++ *
++ * The DRAM map is taken from the running system: physical memory starts at
++ * 0x40000000 and runs past the 4 GiB boundary up to 0x1bfffefff, so the upper
++ * bank has to be described separately.  Most of the holes between the banks
++ * are reserved by the secure world for OP-TEE, the SCP firmware and the
++ * modem, and are marked shared here so U-Boot does not hand them to Linux.
++ */
++
++/dts-v1/;
++
++#include <config.h>
++#include "mt6873.dtsi"
++
++/ {
++	model = "Xiaomi Redmi 10X 5G (atom)";
++	compatible = "xiaomi,atom", "mediatek,mt6873";
++
++	/*
++	 * LK reports 6 GiB of usable DRAM: the populated part of the lower bank
++	 * runs from 0x40000000 up to the boundary and continues to
++	 * 0x1bfffefff in the upper bank.  The DT the vendor ships only claims a
++	 * 2 GiB window and lets LK extend it at boot, so the real map has to be
++	 * spelled out here for U-Boot to see all of it.
++	 */
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0 0x40000000 0 0x80000000>,
++		      <0x1 0x00000000 0x0 0xbfffefff>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/*
++		 * The secure world owns a large part of the lower bank.  Keep it
++		 * out of the memory map U-Boot reports so Linux never allocates
++		 * over ATF, OP-TEE, the SCP firmware or the modem regions.
++		 */
++		/* ramoops lives just above the LK window at 0x4d010000 */
++		ramoops_reserved: ramoops@4d010000 {
++			no-map;
++			reg = <0 0x4d010000 0 0x000e0000>;
++		};
++
++		/* holes the secure world keeps inside the lower bank */
++		secmon_reserved: secmon@70000000 {
++			no-map;
++			reg = <0 0x70000000 0 0x0ff00000>;
++		};
++
++		/* matmap/sspm/scp SRAM window handed over by the bootloader */
++		sspm_reserved: sspm@0c540000 {
++			no-map;
++			reg = <0 0x10400000 0 0x00300000>;
++		};
++
++		/* U-Boot itself runs from the top of the lower bank, keep the
++		 * stack and the relocated image clear of the areas above. */
++		uboot_reserved: uboot@7fc00000 {
++			no-map;
++			reg = <0 0x7fc00000 0 0x00400000>;
++		};
++	};
++
++	chosen {
++		stdout-path = &uart0;
++	};
++};
++
++&watchdog {
++	status = "okay";
++};
++
++&uart0 {
++	status = "okay";
++};
++
++&usb {
++	mediatek,force-vbus;
++	maximum-speed = "high-speed";
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++&u3phy {
++	status = "okay";
++};
+diff --git a/arch/arm/dts/mt6873.dtsi b/arch/arm/dts/mt6873.dtsi
+new file mode 100644
+index 00000000..20f81f90
+--- /dev/null
++++ b/arch/arm/dts/mt6873.dtsi
+@@ -0,0 +1,216 @@
++// SPDX-License-Identifier: (GPL-2.0 OR MIT)
++/*
++ * MediaTek MT6873 / MT6875 (Dimensity 820) SoC
++ *
++ * Only the blocks U-Boot needs before the storage stack is up are described
++ * here: the CPU cluster, the interrupt controller, the UART used as the
++ * debug console, the watchdog and the USB gadget controller used by
++ * fastboot.  Everything else is left to Linux.
++ */
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/phy/phy.h>
++
++/ {
++	compatible = "mediatek,mt6873";
++	interrupt-parent = <&sysirq>;
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu-map {
++			cluster0 {
++				core0 {
++					cpu = <&cpu0>;
++				};
++				core1 {
++					cpu = <&cpu1>;
++				};
++				core2 {
++					cpu = <&cpu2>;
++				};
++				core3 {
++					cpu = <&cpu3>;
++				};
++			};
++
++			cluster1 {
++				core0 {
++					cpu = <&cpu4>;
++				};
++				core1 {
++					cpu = <&cpu5>;
++				};
++				core2 {
++					cpu = <&cpu6>;
++				};
++				core3 {
++					cpu = <&cpu7>;
++				};
++			};
++		};
++
++		cpu0: cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x000>;
++			enable-method = "psci";
++		};
++
++		cpu1: cpu@1 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x100>;
++			enable-method = "psci";
++		};
++
++		cpu2: cpu@2 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x200>;
++			enable-method = "psci";
++		};
++
++		cpu3: cpu@3 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x300>;
++			enable-method = "psci";
++		};
++
++		cpu4: cpu@100 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a76";
++			reg = <0x400>;
++			enable-method = "psci";
++		};
++
++		cpu5: cpu@101 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a76";
++			reg = <0x500>;
++			enable-method = "psci";
++		};
++
++		cpu6: cpu@102 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a76";
++			reg = <0x600>;
++			enable-method = "psci";
++		};
++
++		cpu7: cpu@103 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a76";
++			reg = <0x700>;
++			enable-method = "psci";
++		};
++	};
++
++	clk26m: oscillator {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <26000000>;
++		clock-output-names = "clk26m";
++	};
++
++	soc {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		compatible = "simple-bus";
++		ranges;
++
++		watchdog: watchdog@10007000 {
++			compatible = "mediatek,mt6873-wdt";
++			reg = <0 0x10007000 0 0x100>;
++			status = "disabled";
++		};
++
++		gic: interrupt-controller@c000000 {
++			compatible = "arm,gic-v3";
++			#interrupt-cells = <3>;
++			interrupt-parent = <&gic>;
++			interrupt-controller;
++			reg = <0 0x0c000000 0 0x40000>,
++			      <0 0x0c040000 0 0x200000>;
++		};
++
++		sysirq: interrupt-controller@c530a80 {
++			compatible = "mediatek,mt6873-sysirq",
++				     "mediatek,mt6577-sysirq";
++			interrupt-controller;
++			#interrupt-cells = <3>;
++			#address-cells = <2>;
++			reg = <0 0x0c530a80 0 0x80>;
++			interrupt-parent = <&gic>;
++		};
++
++		topckgen: syscon@10000000 {
++			compatible = "mediatek,mt6873-topckgen", "syscon";
++			reg = <0 0x10000000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		infracfg: syscon@10001000 {
++			compatible = "mediatek,mt6873-infracfg", "syscon";
++			reg = <0 0x10001000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		apmixedsys: syscon@1000c000 {
++			compatible = "mediatek,mt6873-apmixedsys", "syscon";
++			reg = <0 0x1000c000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		/*
++		 * The AP UART0 is the one the bootloader hands the console over
++		 * on, and it is fed from clk26m just like on mt8183.
++		 */
++		uart0: serial@11002000 {
++			compatible = "mediatek,mt6873-uart",
++				     "mediatek,mt6577-uart";
++			reg = <0 0x11002000 0 0x1000>;
++			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>;
++			clock-frequency = <26000000>;
++			clocks = <&clk26m>;
++			clock-names = "baud";
++			status = "disabled";
++		};
++
++		u3phy: usb-phy@11e40000 {
++			compatible = "mediatek,mt6873-tphy",
++				     "mediatek,generic-tphy-v2";
++			#address-cells = <1>;
++			#size-cells = <1>;
++			ranges;
++			reg = <0 0x11e40000 0 0x1000>;
++			#phy-cells = <1>;
++			status = "disabled";
++
++			u3port0: usb-phy@11e40000 {
++				reg = <0x11e40000 0x700>;
++				clocks = <&clk26m>;
++				clock-names = "ref";
++				#phy-cells = <1>;
++			};
++		};
++
++		usb: usb@11201000 {
++			compatible = "mediatek,mt6873-mtu3",
++				     "mediatek,mtu3";
++			reg = <0 0x11201000 0 0x2e00>,
++			      <0 0x11203e00 0 0x0100>;
++			reg-names = "mac", "ippc";
++			interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&u3port0 PHY_TYPE_USB2>;
++			dr_mode = "peripheral";
++			status = "disabled";
++		};
++	};
++};
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index cd841098..cd4b632b 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -75,6 +75,14 @@ config TARGET_MT7988
+ 	  including UART, SPI, SPI flash, USB3.0, MMC, NAND, SNFI, PWM, PCIe,
+ 	  10 Gigabit Ethernet , I2C, and PCIe.
+ 
++config TARGET_MT6873
++	bool "MediaTek MT6873 / MT6875 SoC"
++	select ARM64
++	help
++	  The MediaTek MT6873 (marketed as MT6875 in the Dimensity 820) is an
++	  ARM64 SoC with four Cortex-A76 and four Cortex-A55 cores.  It is
++	  used in several Xiaomi Redmi phones.
++
+ config TARGET_MT8183
+ 	bool "MediaTek MT8183 SoC"
+ 	select ARM64
+@@ -167,6 +175,7 @@ config MTK_MEM_MAP_DDR_BASE_PHY
+ 
+ config MTK_MEM_MAP_DDR_SIZE
+ 	hex "DDR .size in mem_map"
++	default 0x1c0000000 if TARGET_MT6873
+ 	default 0x200000000 if TARGET_MT7987 || TARGET_MT7988 || TARGET_MT8188 || TARGET_MT8195
+ 	default 0x100000000 if TARGET_MT8366
+ 	default 0xc0000000 if TARGET_MT8365
+@@ -194,6 +203,7 @@ config SYS_BOARD
+ 	default "mt7986" if TARGET_MT7986
+ 	default "mt7987" if TARGET_MT7987
+ 	default "mt7988" if TARGET_MT7988
++	default "mt6873" if TARGET_MT6873
+ 	default "mt8183" if TARGET_MT8183
+ 	default "mt8512" if TARGET_MT8512
+ 	default "mt8516" if TARGET_MT8516
+@@ -205,6 +215,7 @@ config SYS_BOARD
+ 	  be used.
+ 
+ config SYS_CONFIG_NAME
++	default "mt6873" if TARGET_MT6873
+ 	default "mt7623" if TARGET_MT7623
+ 	default "mt7629" if TARGET_MT7629
+ 	default "mt7981" if TARGET_MT7981
+@@ -218,6 +229,7 @@ config MTK_BROM_HEADER_INFO
+ 	string
+ 	default "media=nor" if TARGET_MT8518 || TARGET_MT8512 || TARGET_MT7629
+ 	default "media=emmc;arm64=1" if TARGET_MT8188
++	default "media=emmc;arm64=1" if TARGET_MT6873
+ 	default "media=emmc" if TARGET_MT8516 || TARGET_MT8365 || TARGET_MT8366 || TARGET_MT8183 || TARGET_MT8189 || TARGET_MT8195
+ 	default "lk=1" if TARGET_MT7623
+ 
+diff --git a/arch/arm/mach-mediatek/Makefile b/arch/arm/mach-mediatek/Makefile
+index 661fc0b8..ab6bb810 100644
+--- a/arch/arm/mach-mediatek/Makefile
++++ b/arch/arm/mach-mediatek/Makefile
+@@ -13,6 +13,7 @@ obj-$(CONFIG_TARGET_MT7981) += mt7981/
+ obj-$(CONFIG_TARGET_MT7986) += mt7986/
+ obj-$(CONFIG_TARGET_MT7987) += mt7987/
+ obj-$(CONFIG_TARGET_MT7988) += mt7988/
++obj-$(CONFIG_TARGET_MT6873) += mt6873/
+ obj-$(CONFIG_TARGET_MT8183) += mt8183/
+ obj-$(CONFIG_TARGET_MT8188) += mt8188/
+ obj-$(CONFIG_TARGET_MT8189) += mt8189/
+diff --git a/arch/arm/mach-mediatek/mt6873/Makefile b/arch/arm/mach-mediatek/mt6873/Makefile
+new file mode 100644
+index 00000000..886ab7e4
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt6873/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier:	GPL-2.0
++
++obj-y += init.o
+diff --git a/arch/arm/mach-mediatek/mt6873/init.c b/arch/arm/mach-mediatek/mt6873/init.c
+new file mode 100644
+index 00000000..7d599cd2
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt6873/init.c
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MediaTek MT6873 (Dimensity 820) / MT6875 platform setup.
++ *
++ * The DRAM layout is taken from the device tree so that the same image works
++ * on the variants of this board that ship with different memory sizes.
++ */
++
++#include <clk.h>
++#include <dm.h>
++#include <fdtdec.h>
++#include <ram.h>
++#include <asm/arch/misc.h>
++#include <asm/armv8/mmu.h>
++#include <asm/sections.h>
++#include <asm/system.h>
++#include <dm/uclass.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++int dram_init(void)
++{
++	return fdtdec_setup_mem_size_base();
++}
++
++void reset_cpu(void)
++{
++	psci_system_reset();
++}
++
++int print_cpuinfo(void)
++{
++	printf("CPU:   MediaTek MT6873\n");
++	return 0;
++}
+diff --git a/board/mediatek/mt6873/Makefile b/board/mediatek/mt6873/Makefile
+new file mode 100644
+index 00000000..dbee7434
+--- /dev/null
++++ b/board/mediatek/mt6873/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier:	GPL-2.0
++
++obj-y += mt6873_atom.o
+diff --git a/board/mediatek/mt6873/mt6873_atom.c b/board/mediatek/mt6873/mt6873_atom.c
+new file mode 100644
+index 00000000..9dec5a54
+--- /dev/null
++++ b/board/mediatek/mt6873/mt6873_atom.c
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Redmi 10X 5G (codename atom) board setup.
++ *
++ * The board only needs the USB gadget path wired up so that fastboot and the
++ * CDC-ACM console work before the storage stack is ready; everything else is
++ * handled by the device tree and the generic MediaTek drivers.
++ */
++
++#include <dm.h>
++#include <net.h>
++
++int board_init(void)
++{
++	struct udevice *dev;
++	int ret;
++
++	if (CONFIG_IS_ENABLED(USB_GADGET)) {
++		ret = uclass_get_device(UCLASS_USB_GADGET_GENERIC, 0, &dev);
++		if (ret) {
++			pr_err("%s: Cannot find USB device\n", __func__);
++			return ret;
++		}
++	}
++
++	if (CONFIG_IS_ENABLED(USB_ETHER))
++		usb_ether_init();
++
++	return 0;
++}
+diff --git a/configs/mt6873_atom_defconfig b/configs/mt6873_atom_defconfig
+new file mode 100644
+index 00000000..b18dade9
+--- /dev/null
++++ b/configs/mt6873_atom_defconfig
+@@ -0,0 +1,86 @@
++CONFIG_ARM=y
++CONFIG_COUNTER_FREQUENCY=13000000
++CONFIG_POSITION_INDEPENDENT=y
++CONFIG_ARCH_MEDIATEK=y
++CONFIG_TEXT_BASE=0x4c000000
++CONFIG_SYS_MALLOC_F_LEN=0x4000
++CONFIG_NR_DRAM_BANKS=1
++CONFIG_ENV_SIZE=0x1000
++CONFIG_ENV_OFFSET=0x0
++CONFIG_DM_GPIO=y
++CONFIG_DEFAULT_DEVICE_TREE="mt6873-atom"
++CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_TARGET_MT6873=y
++# LK loads its payload at 0x40080000 and reports 6 GiB of DRAM from
++# 0x40000000 across the 4 GiB boundary.  Keep the kernel copy address well
++# clear of the LK window but still inside the lower bank.
++CONFIG_SYS_LOAD_ADDR=0x50000000
++CONFIG_DEBUG_UART_BASE=0x11002000
++CONFIG_DEBUG_UART_CLOCK=26000000
++CONFIG_DEBUG_UART=y
++# CONFIG_PSCI_RESET is not set
++# CONFIG_EFI_LOADER is not set
++CONFIG_FIT=y
++# CONFIG_ARCH_FIXUP_FDT_MEMORY is not set
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="run distro_bootcmd"
++CONFIG_DEFAULT_FDT_FILE="mt6873-atom"
++CONFIG_SYS_CBSIZE=256
++CONFIG_SYS_PBSIZE=276
++# CONFIG_DISPLAY_BOARDINFO is not set
++CONFIG_HUSH_PARSER=y
++CONFIG_CMD_CLK=y
++CONFIG_CMD_GPT=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_UFS=y
++CONFIG_CMD_PART=y
++CONFIG_CMD_SYSBOOT=y
++CONFIG_CMD_EXT4=y
++CONFIG_CMD_FAT=y
++CONFIG_CMD_FS_GENERIC=y
++# CONFIG_DOS_PARTITION is not set
++CONFIG_CLK=y
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x50000000
++CONFIG_FASTBOOT_BUF_SIZE=0x8000000
++CONFIG_FASTBOOT_FLASH=y
++CONFIG_FASTBOOT_FLASH_MMC_DEV=0
++CONFIG_PHY=y
++CONFIG_PINCTRL=y
++CONFIG_BAUDRATE=921600
++CONFIG_DM_SERIAL=y
++CONFIG_DEBUG_UART_ANNOUNCE=y
++CONFIG_MTK_SERIAL=y
++CONFIG_USB=y
++CONFIG_DM_USB_GADGET=y
++CONFIG_USB_MTU3=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_VENDOR_NUM=0x0e8d
++CONFIG_USB_GADGET_PRODUCT_NUM=0x201c
++CONFIG_USB_ETHER=y
++CONFIG_SCSI=y
++CONFIG_WDT=y
++CONFIG_WDT_MTK=y
++
++# Storage: the board ships UFS, not eMMC.  Keep the MediaTek MMC driver for
++# the SD card slot and enable the UFS stack so the partition table is visible.
++CONFIG_UFS=y
++CONFIG_UFS_MEDIATEK=y
++
++# Power: PMIC wrappers follow the mt8195 layout, this board uses mt6359.
++CONFIG_DM_PMIC=y
++CONFIG_DM_PMIC_MTK_PWRAP=y
++CONFIG_DM_REGULATOR=y
++CONFIG_DM_REGULATOR_MT6359=y
++
++# Keep the console quiet at boot but leave the command line usable for
++# bringing the board up over the serial port.
++# CONFIG_CMD_BDI is not set
++# CONFIG_CMD_CONSOLE is not set
++# CONFIG_CMD_BOOTD is not set
++# CONFIG_CMD_ELF is not set
++# CONFIG_CMD_EXPORTENV is not set
++# CONFIG_CMD_IMPORTENV is not set
++# CONFIG_CMD_EDITENV is not set
++# CONFIG_RANDOM_UUID is not set
++# CONFIG_REGEX is not set

@@ -1,0 +1,88 @@
+diff --git a/drivers/mfd/mt6358-irq.c b/drivers/mfd/mt6358-irq.c
+index 74cf208..0372e30 100644
+--- a/drivers/mfd/mt6358-irq.c
++++ b/drivers/mfd/mt6358-irq.c
+@@ -15,6 +15,7 @@
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/suspend.h>
+ 
+ #define MTK_PMIC_REG_WIDTH 16
+ 
+@@ -128,6 +129,67 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
+ 	mutex_unlock(&chip->irqlock);
+ }
+ 
++static void pmic_irq_dump(struct mt6397_chip *chip, const char *phase)
++{
++	struct pmic_irq_data *irqd = chip->irq_data;
++	unsigned int i, j, en_reg, val;
++
++	for (i = 0; i < irqd->num_top; i++) {
++		for (j = 0; j < irqd->pmic_ints[i].num_int_regs; j++) {
++			en_reg = irqd->pmic_ints[i].en_reg +
++				 irqd->pmic_ints[i].en_reg_shift * j;
++			if (regmap_read(chip->regmap, en_reg, &val))
++				continue;
++			dev_info(chip->dev, "%s top=%u reg=%u en=%04x\n",
++				 phase, i, j, val);
++		}
++	}
++}
++
++static void pmic_irq_restore(struct mt6397_chip *chip)
++{
++	struct pmic_irq_data *irqd = chip->irq_data;
++	unsigned int i, top_gp, gp_offset, en_reg, int_regs, shift;
++
++	for (i = 0; i < irqd->num_pmic_irqs; i++) {
++		top_gp = 0;
++		while ((top_gp + 1) < irqd->num_top &&
++		       i >= irqd->pmic_ints[top_gp + 1].hwirq_base)
++			top_gp++;
++
++		gp_offset = i - irqd->pmic_ints[top_gp].hwirq_base;
++		int_regs = gp_offset / MTK_PMIC_REG_WIDTH;
++		shift = gp_offset % MTK_PMIC_REG_WIDTH;
++		en_reg = irqd->pmic_ints[top_gp].en_reg +
++			 irqd->pmic_ints[top_gp].en_reg_shift * int_regs;
++
++		regmap_update_bits(chip->regmap, en_reg, BIT(shift),
++				   irqd->enable_hwirq[i] << shift);
++	}
++}
++
++static int mt6358_irq_pm_notifier(struct notifier_block *notifier,
++				  unsigned long pm_event, void *unused)
++{
++	struct mt6397_chip *chip =
++		container_of(notifier, struct mt6397_chip, pm_nb);
++
++	switch (pm_event) {
++	case PM_SUSPEND_PREPARE:
++		pmic_irq_dump(chip, "suspend");
++		break;
++	case PM_POST_SUSPEND:
++		pmic_irq_dump(chip, "resume before");
++		pmic_irq_restore(chip);
++		pmic_irq_dump(chip, "resume after");
++		break;
++	default:
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
+ static struct irq_chip mt6358_irq_chip = {
+ 	.name = "mt6358-irq",
+ 	.flags = IRQCHIP_SKIP_SET_WAKE,
+@@ -290,5 +352,7 @@ int mt6358_irq_init(struct mt6397_chip *chip)
+ 	}
+ 
+ 	enable_irq_wake(chip->irq);
++	chip->pm_nb.notifier_call = mt6358_irq_pm_notifier;
++	register_pm_notifier(&chip->pm_nb);
+ 	return ret;
+ }

@@ -1,0 +1,33 @@
+diff --git a/drivers/gpu/drm/panfrost/panfrost_mmu.c b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+index f6b91c0..71a04b3 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -378,14 +378,24 @@ static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
+ 				     struct panfrost_mmu *mmu,
+ 				     u64 iova, u64 size)
+ {
++	int ret;
++
+ 	if (mmu->as < 0)
+ 		return;
+ 
+-	pm_runtime_get_noresume(pfdev->dev);
++	/*
++	 * The page tables were just modified in memory, so the flush has to
++	 * reach the hardware even if the device happens to be
++	 * runtime-suspended right now.  pm_runtime_get_noresume() only bumps
++	 * the usage count and lets this operation be skipped while suspended,
++	 * which left the TLB out of sync with the page tables and stuck the
++	 * address space in AS_ACTIVE until a reset.
++	 */
++	ret = pm_runtime_resume_and_get(pfdev->dev);
++	if (ret < 0)
++		return;
+ 
+-	/* Flush the PTs only if we're already awake */
+-	if (pm_runtime_active(pfdev->dev))
+-		mmu_hw_do_operation(pfdev, mmu, iova, size, AS_COMMAND_FLUSH_PT);
++	mmu_hw_do_operation(pfdev, mmu, iova, size, AS_COMMAND_FLUSH_PT);
+ 
+ 	pm_runtime_put_autosuspend(pfdev->dev);
+ }

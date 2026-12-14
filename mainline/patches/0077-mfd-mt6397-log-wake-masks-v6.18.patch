@@ -1,0 +1,57 @@
+diff --git a/drivers/mfd/mt6397-irq.c b/drivers/mfd/mt6397-irq.c
+index 5d2e545..8d8ab5f 100644
+--- a/drivers/mfd/mt6397-irq.c
++++ b/drivers/mfd/mt6397-irq.c
+@@ -133,6 +133,23 @@ static const struct irq_domain_ops mt6397_irq_domain_ops = {
+ 	.map = mt6397_irq_domain_map,
+ };
+ 
++static void mt6397_irq_dump_masks(struct mt6397_chip *chip, const char *phase)
++{
++	unsigned int con0 = 0, con1 = 0, con2 = 0;
++
++	regmap_read(chip->regmap, chip->int_con[0], &con0);
++	regmap_read(chip->regmap, chip->int_con[1], &con1);
++	if (chip->int_con[2])
++		regmap_read(chip->regmap, chip->int_con[2], &con2);
++
++	dev_info(chip->dev,
++		 "%s wake=%08x/%08x/%08x cur=%08x/%08x/%08x int_con=%08x/%08x/%08x\n",
++		 phase,
++		 chip->wake_mask[0], chip->wake_mask[1], chip->wake_mask[2],
++		 chip->irq_masks_cur[0], chip->irq_masks_cur[1],
++		 chip->irq_masks_cur[2], con0, con1, con2);
++}
++
+ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
+ 				  unsigned long pm_event, void *unused)
+ {
+@@ -141,6 +158,7 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
+ 
+ 	switch (pm_event) {
+ 	case PM_SUSPEND_PREPARE:
++		mt6397_irq_dump_masks(chip, "suspend before");
+ 		regmap_write(chip->regmap,
+ 			     chip->int_con[0], chip->wake_mask[0]);
+ 		regmap_write(chip->regmap,
+@@ -148,10 +166,12 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
+ 		if (chip->int_con[2])
+ 			regmap_write(chip->regmap,
+ 				     chip->int_con[2], chip->wake_mask[2]);
++		mt6397_irq_dump_masks(chip, "suspend after");
+ 		enable_irq_wake(chip->irq);
+ 		break;
+ 
+ 	case PM_POST_SUSPEND:
++		mt6397_irq_dump_masks(chip, "resume before");
+ 		regmap_write(chip->regmap,
+ 			     chip->int_con[0], chip->irq_masks_cur[0]);
+ 		regmap_write(chip->regmap,
+@@ -159,6 +179,7 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
+ 		if (chip->int_con[2])
+ 			regmap_write(chip->regmap,
+ 				     chip->int_con[2], chip->irq_masks_cur[2]);
++		mt6397_irq_dump_masks(chip, "resume after");
+ 		disable_irq_wake(chip->irq);
+ 		break;
+ 

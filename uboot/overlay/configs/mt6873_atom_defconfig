@@ -1,0 +1,118 @@
+CONFIG_ARM=y
+CONFIG_COUNTER_FREQUENCY=13000000
+CONFIG_POSITION_INDEPENDENT=y
+CONFIG_ARCH_MEDIATEK=y
+CONFIG_TEXT_BASE=0x4c000000
+CONFIG_SYS_MALLOC_F_LEN=0x4000
+CONFIG_NR_DRAM_BANKS=1
+CONFIG_ENV_SIZE=0x1000
+CONFIG_ENV_OFFSET=0x0
+CONFIG_DM_GPIO=y
+CONFIG_DEFAULT_DEVICE_TREE="mt6873-atom"
+CONFIG_OF_LIBFDT_OVERLAY=y
+CONFIG_TARGET_MT6873=y
+# Needed so board_early_init_f() runs before any driver model setup.
+CONFIG_BOARD_EARLY_INIT_F=y
+# Extra probe points so a hang leaves a marker on the panel.
+CONFIG_BOARD_POSTCLK_INIT=y
+CONFIG_BOARD_EARLY_INIT_R=y
+# LK loads its payload at 0x40080000 and reports 6 GiB of DRAM from
+# 0x40000000 across the 4 GiB boundary.  Keep the kernel copy address well
+# clear of the LK window but still inside the lower bank.
+CONFIG_SYS_LOAD_ADDR=0x50000000
+CONFIG_DEBUG_UART_BASE=0x11002000
+CONFIG_DEBUG_UART_CLOCK=26000000
+CONFIG_DEBUG_UART=y
+# CONFIG_PSCI_RESET is not set
+# CONFIG_EFI_LOADER is not set
+CONFIG_FIT=y
+# CONFIG_ARCH_FIXUP_FDT_MEMORY is not set
+CONFIG_USE_BOOTCOMMAND=y
+CONFIG_BOOTCOMMAND="run distro_bootcmd"
+CONFIG_DEFAULT_FDT_FILE="mt6873-atom"
+CONFIG_SYS_CBSIZE=256
+CONFIG_SYS_PBSIZE=276
+# CONFIG_DISPLAY_BOARDINFO is not set
+CONFIG_HUSH_PARSER=y
+CONFIG_CMD_CLK=y
+CONFIG_CMD_GPT=y
+CONFIG_CMD_MMC=y
+# CONFIG_CMD_UFS is not set
+CONFIG_CMD_PART=y
+CONFIG_CMD_SYSBOOT=y
+CONFIG_CMD_EXT4=y
+CONFIG_CMD_FAT=y
+CONFIG_CMD_FS_GENERIC=y
+# CONFIG_DOS_PARTITION is not set
+CONFIG_CLK=y
+# CONFIG_USB_FUNCTION_FASTBOOT is not set
+CONFIG_FASTBOOT_BUF_ADDR=0x50000000
+CONFIG_FASTBOOT_BUF_SIZE=0x8000000
+CONFIG_FASTBOOT_FLASH=y
+CONFIG_FASTBOOT_FLASH_MMC_DEV=0
+CONFIG_PHY=y
+CONFIG_PINCTRL=y
+CONFIG_BAUDRATE=921600
+CONFIG_DM_SERIAL=y
+CONFIG_DEBUG_UART_ANNOUNCE=y
+CONFIG_MTK_SERIAL=y
+CONFIG_USB=y
+CONFIG_DM_USB_GADGET=y
+CONFIG_USB_MTU3=y
+# MTU3 needs its T-PHY probed first; without this the UDC uclass is empty
+# and no CDC-ACM console can enumerate (both uclasses returned -ENODEV).
+CONFIG_PHY_MTK_TPHY=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_GADGET_VENDOR_NUM=0x1d6b
+CONFIG_USB_GADGET_PRODUCT_NUM=0x0104
+# CONFIG_USB_ETHER is not set
+
+# There is no physical UART header on this phone, so the only way to see
+# U-Boot talk is the CDC-ACM gadget: f_acm.c registers a stdio device named
+# "usbacm" (common/stdio.c:342 calls drv_usbacm_init), and consoles are then
+# picked from the environment.  librem5 uses the same approach.
+# USB_FUNCTION_ACM sits under USB_GADGET_DOWNLOAD in drivers/usb/gadget/Kconfig,
+# so both must be on for f_acm.o to be built and stdio_register() to run.
+CONFIG_USB_GADGET_DOWNLOAD=y
+CONFIG_USB_FUNCTION_ACM=y
+CONFIG_CIRCBUF=y
+CONFIG_SYS_STDIO_DEREGISTER=y
+CONFIG_SYS_CONSOLE_IS_IN_ENV=y
+# Comma-separated stdout like "serial,usbacm" needs the mux; without it
+# console_init_r can only bind one device and a failing gadget leaves the
+# board silent.
+CONFIG_CONSOLE_MUX=y
+CONFIG_CMD_CONSOLE=y
+# Point at the board env file explicitly (qcom-phone does the same); relying
+# on the implicit board/<board>.env lookup silently loses stdout settings.
+CONFIG_ENV_USE_DEFAULT_ENV_TEXT_FILE=y
+CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="board/mediatek/mt6873/mt6873.env"
+# CONFIG_SCSI is not set
+CONFIG_WDT=y
+CONFIG_WDT_MTK=y
+# CONFIG_WATCHDOG_AUTOSTART is not set
+
+# Storage: the MediaTek UFS driver calls into the secure monitor through
+# __arm_smccc_smc, which U-Boot cannot link unless ATF provides the SIP
+# service.  Leave the UFS stack off for the first bring-up so the image can
+# be built and booted; the partition table comes later over fastboot or by
+# enabling the driver once the SIP path is confirmed on hardware.
+# CONFIG_UFS is not set
+# CONFIG_UFS_MEDIATEK is not set
+
+# Power: PMIC wrappers follow the mt8195 layout, this board uses mt6359.
+CONFIG_DM_PMIC=y
+CONFIG_DM_PMIC_MTK_PWRAP=y
+CONFIG_DM_REGULATOR=y
+CONFIG_DM_REGULATOR_MT6359=y
+
+# Keep the console quiet at boot but leave the command line usable for
+# bringing the board up over the serial port.
+# CONFIG_CMD_BDI is not set
+# CONFIG_CMD_BOOTD is not set
+# CONFIG_CMD_ELF is not set
+# CONFIG_CMD_EXPORTENV is not set
+# CONFIG_CMD_IMPORTENV is not set
+# CONFIG_CMD_EDITENV is not set
+# CONFIG_RANDOM_UUID is not set
+# CONFIG_REGEX is not set

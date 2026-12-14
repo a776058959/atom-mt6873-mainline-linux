@@ -1,87 +1,83 @@
-# Redmi 10X 5G mainline Linux
+# Redmi 10X 5G (atom / MT6873) — mainline Linux bring-up
 
-Mainline Linux bring-up work for the Xiaomi Redmi 10X 5G (`atom`,
-`M2004J7AC`, MediaTek MT6873 / Dimensity 820).
+Porting notes, device tree, kernel patches and CI for running **mainline
+Linux** on the Xiaomi Redmi 10X 5G.
 
-This is a hardware-porting and validation repository. It is not an Android
-kernel port. Android data and executables, when discussed, are used only as
-read-only hardware-test fixtures.
+| | |
+|---|---|
+| device | Redmi 10X 5G, codename **atom**, model `M2004J7AC` |
+| SoC | MediaTek Dimensity 820 — platform **MT6873**, software id **MT6875** |
+| baseline | Linux stable **v6.18.59** (frozen; see `docs/00-overview/BASELINE.md`) |
+| mode | recovery-slot only — `boot`, `lk`, `lk2` stay stock |
 
-## Current status
+This is hardware porting, not an Android kernel port. Android is used only as
+a read-only behaviour reference and as flashing/logging host.
 
-- Baseline: Linux stable `v6.18.59`.
-- UFS host/PHY, partition discovery, repeated reads, ext4 read-only mounts and
-  file access have been validated on hardware.
-- USB2 MTU3/CDC ACM bidirectional data transfer and xHCI controller/root-hub
-  initialization have been validated on hardware.
-- UART clocks, MT6359/PWRAP, I2C5/MT6360 and the minimal MT6873 power-domain
-  providers have hardware evidence.
-- Display Stage A passed: MIPI TX PHY and DSI host bind, the DSI IRQ is
-  registered, MMSYS DSI clocks are acquired and the DISP power domain is
-  attached.
-- Display Stage B panel attachment is prepared but has not yet been validated
-  against a freshly compiled DTB.
+## What works
 
-See [docs/STATUS.md](docs/STATUS.md) for completed and pending work, and
-[docs/VALIDATION-HISTORY.md](docs/VALIDATION-HISTORY.md) for evidence limits.
+display (Panfrost → DMA-BUF → Weston → KMSRO → DSI-1, 1080×2400) · 20/20
+s2idle cycles · panel unprepare/prepare 3/3 · FT3518 touch over I²C · both
+keypads · battery via IIO · USB CDC-ACM gadget + xHCI host · UFS read-only ·
+IOMMU/DMA stress with zero faults.
 
-## Repository contents
+## Three things that do not work — read before starting
 
-```text
-mainline/mt6873-atom-usb.dts       formal atom board DTS
-mainline/patches/                  MT6873 kernel and binding patches
-mainline/configs/                  focused driver configuration
-tools/check_mt6873_usb_dts.py      source-level topology/evidence check
-.github/workflows/                  focused DT check and kernel build
-docs/                               public project and validation notes
+1. **CPU cores stay at 26 MHz.** The core clock is owned by the secure world;
+   eight AP-side approaches were tried on hardware and all failed.
+   → [`docs/20-pitfalls/DVFS-26MHZ-SECURE-WORLD.md`](docs/20-pitfalls/DVFS-26MHZ-SECURE-WORLD.md)
+2. **U-Boot cannot give you a USB console on this SoC**, and inserting it after
+   LK does not improve CPU frequency either.
+   → [`docs/20-pitfalls/UBOOT-AS-LK-PAYLOAD.md`](docs/20-pitfalls/UBOOT-AS-LK-PAYLOAD.md)
+3. **WiFi is blocked by DEVAPC** on the AP side — not a driver problem.
+
+## Layout
+
+```
+mainline/          device tree + 97 kernel patches + configs   (CI input, do not move)
+uboot/             U-Boot-as-LK-payload overlay (experiments, documented in docs/)
+tools/             on-device probes: i2cprobe, drmflip, gpu probes, keypad …
+ci/                recovery-image packaging toolchain + boot header parameters
+docs/00-overview/  status, rules, handoff, baseline
+docs/10-hardware/  address maps, SoC comparison, stock baseline
+docs/20-pitfalls/  the expensive lessons (start here)
+docs/30-subsystems/ display, usb, touch, ufs, iommu-gpu, power, connectivity …
+docs/40-references/ vendor DTS, vendor defconfig, mt8192 comparison baseline
+docs/50-analysis/  power/USB, connectivity, feasibility studies
 ```
 
-The default branch deliberately keeps the display host and panel disabled.
-Staged display work is maintained on dedicated branches.
+`mainline/`, `uboot/`, `tools/` and `.github/` paths are load-bearing for CI;
+documentation is organised under `docs/` only.
 
-## Build and DT validation
+## Where to start reading
 
-The GitHub workflows are authoritative because they use a clean Linux
-`v6.18.59` checkout:
+| if you want to… | read |
+|---|---|
+| know what state the port is in | [`docs/00-overview/STATUS.md`](docs/00-overview/STATUS.md) |
+| avoid the mistakes we already made | [`docs/20-pitfalls/PITFALLS.md`](docs/20-pitfalls/PITFALLS.md) |
+| build and flash a test image | [`ci/README.md`](ci/README.md) |
+| understand the device tree | `mainline/mt6873-atom-usb.dts` |
+| see the patch series | [`docs/00-overview/PATCHES.md`](docs/00-overview/PATCHES.md) |
+| port a newer kernel | [`docs/00-overview/BASELINE.md`](docs/00-overview/BASELINE.md) |
 
-- `DT Check` applies all patches, compiles `mt6873-atom-usb.dtb`, runs
-  `dt_binding_check`, runs a single-DTB `dtbs_check`, and checks that
-  `__symbols__` survives.
-- `Build Mainline` compiles `Image.gz` and the atom DTB, with warning/error
-  log gates, and uploads the outputs.
+## Ground rules for this board
 
-For local Linux builds, keep the source and build output on a Linux-native
-filesystem. The sparse Windows reference checkout is not a Kbuild tree.
+- Write **only** to `recovery` and `misc`. A self-built `boot` bricks the
+  device into a bootloop with no adb and no fastboot.
+- Always read the flashed partition back and compare — a truncated write looks
+  exactly like a kernel hang on the panel.
+- Never reboot from the shell during a test.
+- CI treats any compiler warning as a failure.
+- Patches must be pure LF, generated by `git diff`, and pass
+  `git apply --check --whitespace=error`. Never hand-edit hunk headers
+  (see `docs/20-pitfalls/PATCH-HUNK.md`).
 
-## Evidence policy
+## Upstream work referenced
 
-Compilation, DTB generation, bootloader handoff, kernel boot, driver probe,
-hardware functionality, and suspend/resume are distinct evidence levels.
-None of them implies the next.
+Mediatek MT6873 has no upstream device tree. The port stands on
+`mt8192`/`mt8183` support (clocks, pinctrl, MMSYS, IOMMU, Panfrost) plus
+mediaTek's vendor 4.14 tree as behavioural reference only.
 
-Do not claim:
+## Licence
 
-- UFS writes, encrypted userdata, or UFS suspend/resume are working;
-- external USB devices enumerate through xHCI;
-- USB3 gadget, hotplug or role switching is working;
-- the panel attaches or the screen works before Stage B is actually tested;
-- IOMMU, GPU, camera, audio or multimedia work because their nodes compile.
-
-## Deliberately excluded
-
-This repository does not contain:
-
-- device serial numbers or personal device logs;
-- ROM/rootfs images, boot images, recovery images or partition dumps;
-- vendor `vendor-base.dtb` or vendor overlay binary fixtures;
-- private repository history;
-- Android/P2 build output, cached artifacts or credentials.
-
-The text symbol manifest needed for source-level vendor-overlay compatibility
-checks remains included. Binary overlay execution must be performed in the
-private validation environment.
-
-## License
-
-Files retain their upstream SPDX identifiers where present. New porting code
-and documentation are provided under GPL-2.0-only; see [LICENSE](LICENSE).
+Kernel patches are GPL-2.0-only, matching the files they touch; the rest of
+this repository is GPL-2.0-or-later unless stated otherwise. See `LICENSE`.

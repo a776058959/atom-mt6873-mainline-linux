@@ -1,0 +1,115 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mkdir -p /sys/kernel/debug
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "ATOM-GPU-PREREQ-V91: $*" > "$KMSG"
+}
+
+log "marker=ATOM-GPU-PREREQ-V91"
+log "kernel=$(head -n 1 /proc/version)"
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 60
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+# Let deferred provider and regulator probes settle before taking evidence.
+sleep 10
+
+for device in \
+	10027000.spmi \
+	13fbf000.clock-controller \
+	10006000.syscon \
+	10000000.syscon \
+	10001000.syscon \
+	1000c000.syscon \
+	13000000.gpu; do
+	path="/sys/bus/platform/devices/$device"
+	if [ -e "$path" ]; then
+		driver=none
+		[ -L "$path/driver" ] &&
+			driver=$(basename "$(readlink "$path/driver")")
+		log "platform=$device driver=$driver"
+	else
+		log "platform=$device absent"
+	fi
+done
+
+for driver in spmi-mtk spmi-mtk-pmif clk-mt6873-mfg clk-mt6873 clk-mt6873-apmixed; do
+	path="/sys/bus/platform/drivers/$driver"
+	if [ -d "$path" ]; then
+		log "driver=$driver bound=$(find "$path" -maxdepth 1 -type l | wc -l)"
+	else
+		log "driver=$driver absent"
+	fi
+done
+
+for client in /sys/bus/spmi/devices/*; do
+	[ -e "$client" ] || continue
+	driver=none
+	[ -L "$client/driver" ] &&
+		driver=$(basename "$(readlink "$client/driver")")
+	log "spmi_client=$(basename "$client") driver=$driver"
+done
+
+for regulator in /sys/class/regulator/regulator.*; do
+	[ -r "$regulator/name" ] || continue
+	name=$(cat "$regulator/name")
+	case "$name" in
+		Vgpu|vsram_others|vusb|vibr)
+			log "regulator=$name state=$(cat "$regulator/state" 2>/dev/null) microvolts=$(cat "$regulator/microvolts" 2>/dev/null) num_users=$(cat "$regulator/num_users" 2>/dev/null)"
+			;;
+	esac
+done
+
+summary=/sys/kernel/debug/clk/clk_summary
+if [ -r "$summary" ]; then
+	grep -E 'mfg_pll_sel|mfgpll_ck|mfg_bg3d|mfgcfg_bg3d|spmi_mst_sel' \
+		"$summary" 2>/dev/null |
+		while IFS= read -r line; do
+			log "clock=$line"
+		done
+else
+	log "clock_summary=unavailable"
+fi
+
+genpd=/sys/kernel/debug/pm_genpd/pm_genpd_summary
+if [ -r "$genpd" ]; then
+	grep -E 'mfg[0-6]|domain' "$genpd" 2>/dev/null |
+		head -n 80 |
+		while IFS= read -r line; do
+			log "genpd=$line"
+		done
+else
+	log "genpd_summary=unavailable"
+fi
+
+log "probe_complete=yes"
+kill "$watchdog_pid" 2>/dev/null
+log "watchdog=cancelled"
+log "forcing one controlled panic to preserve the provider diagnostic"
+echo c > /proc/sysrq-trigger 2>/dev/null
+
+while :; do
+	sleep 60
+done

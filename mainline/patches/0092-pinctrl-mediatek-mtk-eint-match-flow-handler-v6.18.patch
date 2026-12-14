@@ -1,0 +1,19 @@
+diff --git a/drivers/pinctrl/mediatek/mtk-eint.c b/drivers/pinctrl/mediatek/mtk-eint.c
+--- a/drivers/pinctrl/mediatek/mtk-eint.c
++++ b/drivers/pinctrl/mediatek/mtk-eint.c
+@@ -214,6 +214,15 @@
+ 	}
+ 
+ 	mtk_eint_ack(d);
++	/*
++	 * Keep the flow handler in sync with the hardware trigger mode.
++	 * handle_level_irq() never replays an edge that arrived while an
++	 * IRQF_ONESHOT thread had the line masked, so edge-type EINTs
++	 * lose interrupts; level EINTs must stay level-triggered to
++	 * avoid re-entering forever while the line stays asserted.
++	 */
++	irq_set_handler_locked(d, type & IRQ_TYPE_EDGE_BOTH ?
++			       handle_edge_irq : handle_level_irq);
+ 	if (!masked)
+ 		mtk_eint_unmask(d);
+ 

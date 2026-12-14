@@ -1,0 +1,24 @@
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 1aed997..e0fc500 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -473,8 +473,18 @@ static int mtk_wdt_suspend(struct device *dev)
+ {
+ 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&mtk_wdt->wdt_dev))
++	/*
++	 * The bootloader may leave the watchdog running without a
++	 * userspace owner. Stop it across system suspend as well,
++	 * otherwise it can reset the SoC while suspended.
++	 */
++	if (watchdog_active(&mtk_wdt->wdt_dev) ||
++	    watchdog_hw_running(&mtk_wdt->wdt_dev)) {
+ 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
++		if (!watchdog_active(&mtk_wdt->wdt_dev))
++			clear_bit(WDOG_HW_RUNNING,
++				  &mtk_wdt->wdt_dev.status);
++	}
+ 
+ 	return 0;
+ }

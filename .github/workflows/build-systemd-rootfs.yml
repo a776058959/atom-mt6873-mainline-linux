@@ -1,0 +1,67 @@
+name: Build Systemd Rootfs Initramfs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cpio file xz-utils
+
+      - name: Fetch Alpine minirootfs
+        run: |
+          set -eux
+          curl -fL \
+            -o alpine-aarch64.tar.gz \
+            https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.8-aarch64.tar.gz
+          echo '36091efacd083c1cf5a8c837272530bff4fc72db1fbfdef559f52de0d890bca4  alpine-aarch64.tar.gz' |
+            sha256sum -c -
+
+      - name: Assemble initramfs
+        run: |
+          set -eux
+          mkdir -p rootfs
+          tar -xzf alpine-aarch64.tar.gz -C rootfs
+          install -Dm755 tools/systemd-rootfs/init rootfs/init
+          test -x rootfs/init
+          test -x rootfs/bin/busybox
+          file rootfs/init rootfs/bin/busybox
+          (
+            cd rootfs
+            find . -print | sort
+          ) > systemd-initramfs-files.txt
+          du -sh rootfs
+
+      - name: Pack initramfs
+        run: |
+          set -eux
+          output="$GITHUB_WORKSPACE/systemd-rootfs-initramfs.cpio.gz"
+          (
+            cd rootfs
+            find . -print0 |
+              cpio --null --owner=0:0 --format=newc -o 2>/tmp/cpio.log |
+              gzip -9 > "$output"
+          )
+          gzip -t "$output"
+          size=$(stat -c %s "$output")
+          sha256sum "$output" | tee systemd-rootfs-initramfs.sha256
+          test "$size" -lt 20000000
+
+      - name: Upload initramfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: atom-systemd-rootfs-${{ github.run_id }}
+          path: |
+            systemd-rootfs-initramfs.cpio.gz
+            systemd-rootfs-initramfs.sha256
+            systemd-initramfs-files.txt

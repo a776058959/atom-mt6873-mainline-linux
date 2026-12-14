@@ -1,0 +1,162 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mkdir -p /sys/kernel/debug
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "ATOM-GPU-PROBE-V92: $*" > "$KMSG"
+}
+
+value()
+{
+	cat "$1" 2>/dev/null || echo unavailable
+}
+
+log "marker=ATOM-GPU-PROBE-V92"
+log "kernel=$(head -n 1 /proc/version)"
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 75
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+# Let Panfrost, its power domains and the regulator core settle.
+sleep 15
+
+for device in \
+	13000000.gpu \
+	13fbf000.clock-controller \
+	10027000.spmi \
+	10006000.syscon \
+	10000000.syscon \
+	10001000.syscon \
+	1000c000.syscon; do
+	path="/sys/bus/platform/devices/$device"
+	if [ -e "$path" ]; then
+		driver=none
+		[ -L "$path/driver" ] &&
+			driver=$(basename "$(readlink "$path/driver")")
+		log "platform=$device driver=$driver"
+	else
+		log "platform=$device absent"
+	fi
+done
+
+for driver in panfrost clk-mt6873-mfg clk-mt6873 spmi-mtk; do
+	path="/sys/bus/platform/drivers/$driver"
+	if [ -d "$path" ]; then
+		log "driver=$driver bound=$(find "$path" -maxdepth 1 -type l | wc -l)"
+	else
+		log "driver=$driver absent"
+	fi
+done
+
+for client in /sys/bus/spmi/devices/*; do
+	[ -e "$client" ] || continue
+	driver=none
+	[ -L "$client/driver" ] &&
+		driver=$(basename "$(readlink "$client/driver")")
+	log "spmi_client=$(basename "$client") driver=$driver"
+done
+
+for regulator in /sys/class/regulator/regulator.*; do
+	[ -r "$regulator/name" ] || continue
+	name=$(cat "$regulator/name")
+	case "$name" in
+		Vgpu|vsram_others|vusb|vibr)
+			log "regulator=$name state=$(value "$regulator/state") microvolts=$(value "$regulator/microvolts") num_users=$(value "$regulator/num_users")"
+			;;
+	esac
+done
+
+summary=/sys/kernel/debug/clk/clk_summary
+if [ -r "$summary" ]; then
+	grep -E 'mfgpll_ck|mfg_pll_sel|mfg_bg3d|spmi_mst_sel' \
+		"$summary" 2>/dev/null |
+		while IFS= read -r line; do
+			log "clock=$line"
+		done
+else
+	log "clock_summary=unavailable"
+fi
+
+genpd=/sys/kernel/debug/pm_genpd/pm_genpd_summary
+if [ -r "$genpd" ]; then
+	grep -E 'mfg[0-6]|13000000.gpu' "$genpd" 2>/dev/null |
+		head -n 80 |
+		while IFS= read -r line; do
+			log "genpd=$line"
+		done
+else
+	log "genpd_summary=unavailable"
+fi
+
+interrupts=/proc/interrupts
+if [ -r "$interrupts" ]; then
+	grep -iE 'panfrost|mali|13000000.gpu' "$interrupts" 2>/dev/null |
+		while IFS= read -r line; do
+			log "irq=$line"
+		done
+fi
+
+if [ -d /dev/dri ]; then
+	for node in /dev/dri/*; do
+		[ -e "$node" ] || continue
+		log "dri_node=$node"
+	done
+else
+	log "dri_node=none"
+fi
+
+for name in /sys/kernel/debug/dri/*/name; do
+	[ -r "$name" ] || continue
+	log "drm_name=$name value=$(cat "$name" 2>/dev/null)"
+done
+
+for card in /sys/class/drm/card*; do
+	[ -e "$card" ] || continue
+	log "drm_card=$(basename "$card")"
+	if [ -r "$card/device/uevent" ]; then
+		grep -E 'DRIVER=|OF_COMPATIBLE|OF_NAME=' "$card/device/uevent" 2>/dev/null |
+			while IFS= read -r line; do
+				log "drm_uevent=$line"
+			done
+	fi
+done
+
+deferred=/sys/kernel/debug/devices_deferred
+if [ -r "$deferred" ]; then
+	while IFS= read -r line; do
+		log "deferred=$line"
+	done < "$deferred"
+else
+	log "deferred=unavailable"
+fi
+
+log "gpu_probe_complete=yes"
+kill "$watchdog_pid" 2>/dev/null
+log "watchdog=cancelled"
+log "forcing one controlled panic to preserve the GPU probe diagnostic"
+echo c > /proc/sysrq-trigger 2>/dev/null
+
+while :; do
+	sleep 60
+done

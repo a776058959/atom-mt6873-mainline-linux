@@ -1,0 +1,28 @@
+diff --git a/drivers/clk/mediatek/clk-mt6873-apmixedsys.c b/drivers/clk/mediatek/clk-mt6873-apmixedsys.c
+index a5db3b9..738f136 100644
+--- a/drivers/clk/mediatek/clk-mt6873-apmixedsys.c
++++ b/drivers/clk/mediatek/clk-mt6873-apmixedsys.c
+@@ -135,7 +135,8 @@ static const struct mtk_pll_data mt6873_plls[] = {
+ static bool clk_mt6873_apmixed_root_is_supported(void)
+ {
+ 	return of_device_is_compatible(of_root, "mediatek,MT6873") ||
+-	       of_device_is_compatible(of_root, "mediatek,mt6873");
++	       of_device_is_compatible(of_root, "mediatek,mt6873") ||
++	       of_device_is_compatible(of_root, "mediatek,mt6875");
+ }
+ 
+ static int clk_mt6873_apmixed_probe(struct platform_device *pdev)
+diff --git a/drivers/clk/mediatek/clk-mt6873.c b/drivers/clk/mediatek/clk-mt6873.c
+index e4b5ccf..907bf2c 100644
+--- a/drivers/clk/mediatek/clk-mt6873.c
++++ b/drivers/clk/mediatek/clk-mt6873.c
+@@ -387,7 +387,8 @@ static const struct mt6873_clk_desc imp_iic_wrap_n_desc = {
+ static bool clk_mt6873_root_is_supported(void)
+ {
+ 	return of_device_is_compatible(of_root, "mediatek,MT6873") ||
+-	       of_device_is_compatible(of_root, "mediatek,mt6873");
++	       of_device_is_compatible(of_root, "mediatek,mt6873") ||
++	       of_device_is_compatible(of_root, "mediatek,mt6875");
+ }
+ 
+ static int clk_mt6873_probe(struct platform_device *pdev)

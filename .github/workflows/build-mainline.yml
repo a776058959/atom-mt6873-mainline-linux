@@ -7,6 +7,13 @@ on:
         description: Linux stable tag
         required: true
         default: v6.18.59
+      extra_config:
+        description: Optional extra config file, relative to the repository root
+        required: false
+        default: ""
+  push:
+    branches:
+      - ci/iommu-dma-v130
 
 permissions:
   contents: read
@@ -15,6 +22,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      LINUX_REF: ${{ github.event.inputs.linux_ref || 'v6.18.59' }}
+      EXTRA_CONFIG: ${{ github.event.inputs.extra_config || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -27,7 +37,7 @@ jobs:
 
       - name: Fetch Linux
         run: |
-          git clone --depth 1 --branch "${{ inputs.linux_ref }}" \
+          git clone --depth 1 --branch "$LINUX_REF" \
             https://github.com/gregkh/linux.git linux
           git -C linux log -1 --oneline
 
@@ -51,13 +61,66 @@ jobs:
       - name: Configure kernel
         run: |
           cd linux
+          if [ -z "$EXTRA_CONFIG" ] && [ "${{ github.ref_name }}" = "ci/iommu-dma-v130" ]; then
+            EXTRA_CONFIG=mainline/configs/atom-iommu-dma-debug.config
+          fi
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           scripts/kconfig/merge_config.sh -m .config \
             "$GITHUB_WORKSPACE/mainline/configs/atom-ufs-drivers.config"
+          if [ -n "$EXTRA_CONFIG" ]; then
+            scripts/kconfig/merge_config.sh -m .config \
+              "$GITHUB_WORKSPACE/$EXTRA_CONFIG"
+          fi
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          if [ -n "$EXTRA_CONFIG" ]; then
+            grep -q '^CONFIG_DMA_API_DEBUG=y$' .config
+            grep -q '^CONFIG_IOMMU_DEBUGFS=y$' .config
+          fi
           grep -q '^CONFIG_COMMON_CLK_MT6873=y$' .config
           grep -q '^CONFIG_DRM_MEDIATEK=y$' .config
+          grep -q '^CONFIG_BACKLIGHT_CLASS_DEVICE=y$' .config
+          grep -q '^CONFIG_DRM_PANEL_SAMSUNG_S6E8FC01=y$' .config
+          grep -q '^CONFIG_I2C_CHARDEV=y$' .config
+          grep -q '^CONFIG_REGULATOR_MT6360=y$' .config
+          grep -q '^CONFIG_SPMI_MTK_PMIF=y$' .config
+          grep -q '^CONFIG_REGULATOR_MT6315=y$' .config
           grep -q '^CONFIG_SCSI_UFS_MEDIATEK=y$' .config
+          grep -q '^CONFIG_MTK_SMI=y$' .config
+          grep -q '^CONFIG_MTK_IOMMU=y$' .config
+          grep -q '^CONFIG_DRM_PANFROST=y$' .config
+          grep -q '^CONFIG_OVERLAY_FS=y$' .config
+          grep -q '^CONFIG_CGROUPS=y$' .config
+          grep -q '^CONFIG_PID_NS=y$' .config
+          grep -q '^CONFIG_PSTORE_CONSOLE=y$' .config
+          grep -q '^CONFIG_PSTORE_PMSG=y$' .config
+          grep -q '^CONFIG_PSTORE_RAM=y$' .config
+
+      - name: Build I2C0 diagnostic
+        run: |
+          set -eux
+          aarch64-linux-gnu-gcc \
+            -nostdlib -static -ffreestanding \
+            -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror \
+            -Wl,-e,_start -o i2cprobe tools/i2cprobe.c
+          aarch64-linux-gnu-gcc \
+            -nostdlib -static -ffreestanding \
+            -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror \
+            -Wl,-e,_start -o i2cbias tools/i2cbias.c
+          aarch64-linux-gnu-gcc \
+            -static -O2 -Wall -Wextra -Werror \
+            -o powerkey-blank tools/powerkey-blank.c
+          file i2cprobe | tee i2cprobe.file
+          grep -q 'ARM aarch64' i2cprobe.file
+          file i2cbias | tee i2cbias.file
+          grep -q 'ARM aarch64' i2cbias.file
+          file powerkey-blank | tee powerkey-blank.file
+          grep -q 'ARM aarch64' powerkey-blank.file
+          readelf -h i2cprobe > i2cprobe.readelf
+          grep -q 'Machine:.*AArch64' i2cprobe.readelf
+          readelf -h i2cbias > i2cbias.readelf
+          grep -q 'Machine:.*AArch64' i2cbias.readelf
+          readelf -h powerkey-blank > powerkey-blank.readelf
+          grep -q 'Machine:.*AArch64' powerkey-blank.readelf
 
       - name: Build Image.gz and atom DTB
         run: |
@@ -74,6 +137,9 @@ jobs:
       - name: Record hashes
         run: |
           sha256sum \
+            i2cprobe \
+            i2cbias \
+            powerkey-blank \
             linux/arch/arm64/boot/Image.gz \
             linux/arch/arm64/boot/dts/mediatek/mt6873-atom-usb.dtb \
             > build-outputs.sha256
@@ -86,5 +152,14 @@ jobs:
           path: |
             build-mainline.log
             build-outputs.sha256
+            i2cprobe
+            i2cprobe.file
+            i2cprobe.readelf
+            i2cbias
+            i2cbias.file
+            i2cbias.readelf
+            powerkey-blank
+            powerkey-blank.file
+            powerkey-blank.readelf
             linux/arch/arm64/boot/Image.gz
             linux/arch/arm64/boot/dts/mediatek/mt6873-atom-usb.dtb

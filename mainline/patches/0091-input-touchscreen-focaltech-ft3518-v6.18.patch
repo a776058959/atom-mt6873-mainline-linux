@@ -1,0 +1,714 @@
+diff --git a/Documentation/devicetree/bindings/input/touchscreen/focaltech,ft3518.yaml b/Documentation/devicetree/bindings/input/touchscreen/focaltech,ft3518.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/input/touchscreen/focaltech,ft3518.yaml
+@@ -0,0 +1,46 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/input/touchscreen/focaltech,ft3518.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: FocalTech FT3518 capacitive touchscreen controller
++
++maintainers:
++  - a776058959 <a776058959@users.noreply.github.com>
++
++description: |
++  The FT3518 is a FocalTech capacitive touchscreen controller connected
++  over I2C. It exposes a register interface with chip ID at 0xA3/0x9F
++  and a multi-touch report block starting at 0x00.
++
++allOf:
++  - $ref: touchscreen.yaml#
++
++properties:
++  compatible:
++    const: focaltech,ft3518
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  reset-gpios:
++    maxItems: 1
++    description: Active-low reset line.
++
++  avdd-supply:
++    description: Analog supply rail for the controller.
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - reset-gpios
++  - avdd-supply
++  - touchscreen-size-x
++  - touchscreen-size-y
++
++unevaluatedProperties: false
+diff --git a/drivers/input/touchscreen/focaltech_ft3518.c b/drivers/input/touchscreen/focaltech_ft3518.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/input/touchscreen/focaltech_ft3518.c
+@@ -0,0 +1,628 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FocalTech FT3518 capacitive touchscreen driver.
++ *
++ * Minimal mainline driver for the Redmi 10X 5G (atom) panel.  The
++ * controller exposes a FocalTech register interface at I2C address 0x38:
++ * chip ID in 0xA3/0x9F and a multi-touch report block starting at 0x00.
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
++#include <linux/pm_qos.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <linux/input/touchscreen.h>
++
++#define FT3518_REG_TD_STATUS		0x02
++#define FT3518_REG_CHIP_ID		0xA3
++#define FT3518_REG_CHIP_ID2		0x9F
++#define FT3518_REG_POWER_MODE		0xA5
++
++#define FT3518_CHIP_ID_H		0x54
++#define FT3518_CHIP_ID_L		0x52
++#define FT3518_POWER_MODE_SLEEP		0x03
++
++#define FT3518_MAX_TOUCHES		10
++#define FT3518_ONE_TOUCH_LEN		6
++#define FT3518_DATA_LEN			(FT3518_MAX_TOUCHES * FT3518_ONE_TOUCH_LEN + 3)
++
++#define FT3518_TOUCH_EVENT_DOWN		0
++#define FT3518_TOUCH_EVENT_UP		1
++#define FT3518_TOUCH_EVENT_CONTACT	2
++#define FT3518_TOUCH_EVENT_RESERVED	3
++
++struct ft3518_ts {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct gpio_desc *reset_gpio;
++	struct regulator *avdd;
++	struct mutex lock;	/* serializes register access */
++	struct delayed_work release_work;
++	struct pm_qos_request qos;
++	struct touchscreen_properties prop;
++	/*
++	 * Runtime counters exposed through sysfs.  They are plain increments
++	 * in the IRQ path on purpose: printing from the interrupt thread at
++	 * report rate floods a 115200 serial console and stalls the box.
++	 */
++	u32 stat_frames;
++	u32 stat_jumps;
++	u32 stat_idchg;
++	u32 stat_rejects;
++	u32 stat_releases;
++	u32 stat_p1;
++	u32 stat_p2;
++	u32 stat_p3p;
++	u16 last_x;
++	u16 last_y;
++	u8 last_id;
++	bool last_valid;
++	bool verbose;
++	u32 last_active;
++	u32 x_max;
++	u32 y_max;
++};
++
++static int ft3518_i2c_read(struct ft3518_ts *ts, u8 reg, u8 *buf, u8 len)
++{
++	int nmsgs = 2;
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = ts->client->addr,
++			.flags = 0,
++			.len = 1,
++			.buf = &reg,
++		},
++		{
++			.addr = ts->client->addr,
++			.flags = I2C_M_RD,
++			.len = len,
++			.buf = buf,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(ts->client->adapter, msgs, nmsgs);
++	if (ret == nmsgs)
++		return 0;
++	if (ret < 0)
++		return ret;
++
++	return -EIO;
++}
++
++static int ft3518_i2c_write(struct ft3518_ts *ts, u8 reg, u8 value)
++{
++	u8 buf[2] = { reg, value };
++	struct i2c_msg msg = {
++		.addr = ts->client->addr,
++		.flags = 0,
++		.len = sizeof(buf),
++		.buf = buf,
++	};
++	int ret;
++
++	ret = i2c_transfer(ts->client->adapter, &msg, 1);
++	if (ret == 1)
++		return 0;
++	if (ret < 0)
++		return ret;
++
++	return -EIO;
++}
++
++static void ft3518_reset(struct ft3518_ts *ts)
++{
++	/* reset-gpios is active low: 1 drives the line low. */
++	gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	msleep(20);
++	gpiod_set_value_cansleep(ts->reset_gpio, 0);
++	msleep(100);
++}
++
++static int ft3518_read_id(struct ft3518_ts *ts)
++{
++	u8 id[2];
++	int ret;
++	int i;
++
++	for (i = 0; i < 20; i++) {
++		ret = ft3518_i2c_read(ts, FT3518_REG_CHIP_ID, &id[0], 1);
++		if (!ret)
++			ret = ft3518_i2c_read(ts, FT3518_REG_CHIP_ID2, &id[1], 1);
++		if (!ret && id[0] == FT3518_CHIP_ID_H &&
++		    id[1] == FT3518_CHIP_ID_L)
++			return 0;
++
++		msleep(100);
++	}
++
++	return -ENODEV;
++}
++
++static irqreturn_t ft3518_irq_hard(int irq, void *data)
++{
++	return IRQ_WAKE_THREAD;
++}
++
++static irqreturn_t ft3518_irq(int irq, void *data)
++{
++	struct ft3518_ts *ts = data;
++	struct {
++		u8 id;
++		u8 event;
++		u16 x;
++		u16 y;
++	} pts[FT3518_MAX_TOUCHES];
++	u8 buf[FT3518_DATA_LEN];
++	int round;
++	int ret;
++
++	/*
++	 * The controller latches INT low until the frame is read out, and it
++	 * only raises the next edge after that.  If the threaded handler is
++	 * scheduled late the read is late too, INT stays asserted, and the
++	 * controller merges the frames it produced meanwhile -- which is why
++	 * the measured rate sat around 18 IRQ/s against the vendor 128/s.
++	 * Cap the CPU wakeup latency while a finger is down.
++	 */
++	cpu_latency_qos_update_request(&ts->qos, 500);
++
++	mutex_lock(&ts->lock);
++
++	/*
++	 * The controller buffers frames, so drain what is pending.  Parse
++	 * and validate the whole frame before touching the input device:
++	 * reporting inside the parse loop leaked half of a rejected frame
++	 * into the next sync and made the pointer jump on the first touch.
++	 */
++	for (round = 0; round < 1; round++) {
++		u32 active = 0;
++		u32 gone;
++		u32 ids = 0;
++		bool valid = true;
++		u8 points;
++		u8 n = 0;
++		int i;
++
++		memset(buf, 0, sizeof(buf));
++		ret = ft3518_i2c_read(ts, 0x00, buf, sizeof(buf));
++		if (ret)
++			break;
++
++		points = buf[FT3518_REG_TD_STATUS] & 0x0F;
++		if (points == 1)
++			ts->stat_p1++;
++		else if (points == 2)
++			ts->stat_p2++;
++		else if (points > 2)
++			ts->stat_p3p++;
++
++		/*
++		 * An empty read is not a finger lift: the controller
++		 * buffers frames, and a zero point counter only means no
++		 * frame is pending.
++		 */
++		if (!points) {
++			/*
++			 * INT can be asserted a moment before the frame
++			 * becomes visible; retry briefly instead of
++			 * stranding it until the next edge.
++			 */
++			if (round < 2) {
++				usleep_range(1000, 2000);
++				continue;
++			}
++			break;
++		}
++		if (points > FT3518_MAX_TOUCHES)
++			break;
++
++		/*
++		 * Only the first 'points' entries are valid.  Entries
++		 * beyond that can hold stale data whose id/event bytes
++		 * look like a real finger.  Reject the frame when an id is
++		 * duplicated or out of range, or a coordinate is out of
++		 * range.
++		 */
++		for (i = 0; i < points; i++) {
++			int base = i * FT3518_ONE_TOUCH_LEN;
++			u8 event = buf[base + 3] >> 6;
++			u8 id = buf[base + 5] >> 4;
++			u16 x = ((buf[base + 3] & 0x0F) << 8) | buf[base + 4];
++			u16 y = ((buf[base + 5] & 0x0F) << 8) | buf[base + 6];
++
++			if (ts->verbose)
++				dev_info(&ts->client->dev,
++					 "RAW i=%d b3=%02x b4=%02x b5=%02x b6=%02x ev=%u id=%u x=%u y=%u p=%u\n",
++					 i, buf[base + 3], buf[base + 4], buf[base + 5],
++					 buf[base + 6], event, id, x, y, points);
++
++			/*
++			 * The point counter says how many entries the frame has,
++			 * but not all of them are contacts: an entry is only a
++			 * finger when its event code says down or contact.  The
++			 * vendor driver drops reserved (3) entries and skips ids
++			 * it has already seen instead of rejecting the frame.
++			 * Without this a single finger produced two point
++			 * frames, and the compositor read them as a two finger
++			 * gesture -- which is why a drag scrolled backwards.
++			 */
++			if (event == FT3518_TOUCH_EVENT_RESERVED)
++				continue;
++			if (ids & BIT(id))
++				continue;
++			if (id >= FT3518_MAX_TOUCHES ||
++			    x >= ts->x_max || y >= ts->y_max) {
++				valid = false;
++				break;
++			}
++			ids |= BIT(id);
++			pts[n].id = id;
++			pts[n].event = event;
++			pts[n].x = x;
++			pts[n].y = y;
++			n++;
++		}
++		ts->stat_frames++;
++		if (!valid) {
++			ts->stat_rejects++;
++			if (ts->verbose)
++				dev_info(&ts->client->dev,
++					 "ft3518: reject frame points=%u\n", points);
++			continue;
++		}
++
++		for (i = 0; i < n; i++) {
++			if (pts[i].event == FT3518_TOUCH_EVENT_UP)
++				continue;
++
++			/*
++			 * Count how often the reported point moves between frames.
++			 * A held finger must not move, so stat_jumps and stat_idchg
++			 * separate "the controller reports a wandering position"
++			 * from "the slot bookkeeping invents points".  Counting is
++			 * free; printing is behind ts->verbose so an accidental
++			 * enable cannot flood the console.
++			 */
++			if (ts->last_valid) {
++				if (abs((int)pts[i].x - (int)ts->last_x) > 30 ||
++				    abs((int)pts[i].y - (int)ts->last_y) > 30) {
++					ts->stat_jumps++;
++					if (ts->verbose)
++						dev_info(&ts->client->dev,
++							 "ft3518: jump id=%u x=%u y=%u (prev %u,%u)\n",
++							 pts[i].id, pts[i].x, pts[i].y,
++							 ts->last_x, ts->last_y);
++				}
++				if (pts[i].id != ts->last_id) {
++					ts->stat_idchg++;
++					if (ts->verbose)
++						dev_info(&ts->client->dev,
++							 "ft3518: idchg %u -> %u\n",
++							 ts->last_id, pts[i].id);
++				}
++			}
++			if (i == 0) {
++				ts->last_x = pts[i].x;
++				ts->last_y = pts[i].y;
++				ts->last_id = pts[i].id;
++				ts->last_valid = true;
++			}
++
++			input_mt_slot(ts->input, pts[i].id);
++			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER,
++						   true);
++			/*
++			 * Report through the touchscreen helpers so the DT
++			 * orientation properties (inverted / swapped axes) and
++			 * the axis ranges parsed from the device tree are
++			 * applied.  Writing ABS_MT_POSITION_* directly bypassed
++			 * them, which is what made a drag run backwards.
++			 */
++			touchscreen_report_pos(ts->input, &ts->prop,
++					       pts[i].x, pts[i].y, true);
++			active |= BIT(pts[i].id);
++		}
++
++		/*
++		 * Release only the slots that disappeared since the previous
++		 * frame.  Releasing every inactive slot each frame meant that a
++		 * single short or slightly malformed read dropped a held
++		 * finger and the next frame pressed it again, which libinput
++		 * sees as a tap on whatever sits under the bogus coordinate.
++		 */
++		gone = ts->last_active & ~active;
++
++		for (i = 0; i < FT3518_MAX_TOUCHES; i++) {
++			if (!(gone & BIT(i)))
++				continue;
++			input_mt_slot(ts->input, i);
++			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER,
++						   false);
++		}
++		ts->last_active = active;
++
++		input_report_key(ts->input, BTN_TOUCH, ts->last_active != 0);
++		input_sync(ts->input);
++		mod_delayed_work(system_wq, &ts->release_work,
++				 msecs_to_jiffies(200));
++	}
++	mutex_unlock(&ts->lock);
++
++	return IRQ_HANDLED;
++}
++
++static void ft3518_release_work(struct work_struct *work)
++{
++	struct ft3518_ts *ts = container_of(to_delayed_work(work),
++					    struct ft3518_ts, release_work);
++	u8 status = 0;
++	int ret;
++	int i;
++
++	mutex_lock(&ts->lock);
++	/*
++	 * A finger held still stops producing frames.  Release the
++	 * slots only when a successful read reports no point: an I2C
++	 * error proves nothing, and treating it as a lift released the
++	 * slots under a held finger so the next frame became a tap.
++	 */
++	ret = ft3518_i2c_read(ts, FT3518_REG_TD_STATUS, &status, 1);
++	if (ret || (status & 0x0F)) {
++		mod_delayed_work(system_wq, &ts->release_work,
++				 msecs_to_jiffies(200));
++		mutex_unlock(&ts->lock);
++		return;
++	}
++	/* Finger is up: stop holding the CPU out of deep idle. */
++	cpu_latency_qos_update_request(&ts->qos, PM_QOS_DEFAULT_VALUE);
++	ts->stat_releases++;
++	ts->last_valid = false;
++	ts->last_active = 0;
++	if (ts->verbose)
++		dev_info(&ts->client->dev, "ft3518: release slots\n");
++	for (i = 0; i < FT3518_MAX_TOUCHES; i++) {
++		input_mt_slot(ts->input, i);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
++	}
++	input_report_key(ts->input, BTN_TOUCH, 0);
++	input_sync(ts->input);
++	mutex_unlock(&ts->lock);
++}
++
++/*
++ * Runtime statistics, read once with cat(1) instead of printing from the
++ * interrupt thread.  Verbosity is opt-in through the verbose attribute.
++ */
++static ssize_t stats_show(struct device *dev,
++			  struct device_attribute *attr, char *buf)
++{
++	struct ft3518_ts *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf,
++			  "frames=%u rejects=%u jumps=%u idchg=%u releases=%u p1=%u p2=%u p3p=%u verbose=%u\n",
++			  ts->stat_frames, ts->stat_rejects, ts->stat_jumps,
++			  ts->stat_idchg, ts->stat_releases, ts->stat_p1,
++			  ts->stat_p2, ts->stat_p3p, ts->verbose);
++}
++
++static ssize_t stats_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct ft3518_ts *ts = dev_get_drvdata(dev);
++	unsigned int val;
++
++	if (kstrtouint(buf, 0, &val))
++		return -EINVAL;
++
++	ts->verbose = val != 0;
++	return count;
++}
++static DEVICE_ATTR_RW(stats);
++
++static int ft3518_probe(struct i2c_client *client)
++{
++	struct ft3518_ts *ts;
++	struct input_dev *input;
++	u32 x_max;
++	u32 y_max;
++	unsigned long irq_flags;
++	int ret;
++
++	ts = devm_kzalloc(&client->dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->client = client;
++	mutex_init(&ts->lock);
++	i2c_set_clientdata(client, ts);
++
++	ret = device_property_read_u32(&client->dev, "touchscreen-size-x",
++				       &x_max);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "missing touchscreen-size-x\n");
++
++	ret = device_property_read_u32(&client->dev, "touchscreen-size-y",
++				       &y_max);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "missing touchscreen-size-y\n");
++
++	ts->x_max = x_max;
++	ts->y_max = y_max;
++
++	ts->avdd = devm_regulator_get(&client->dev, "avdd");
++	if (IS_ERR(ts->avdd))
++		return dev_err_probe(&client->dev, PTR_ERR(ts->avdd),
++				     "failed to get avdd\n");
++
++	ts->reset_gpio = devm_gpiod_get(&client->dev, "reset",
++					GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->reset_gpio))
++		return dev_err_probe(&client->dev, PTR_ERR(ts->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	ret = regulator_enable(ts->avdd);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to enable avdd\n");
++
++	msleep(10);
++	ft3518_reset(ts);
++
++	ret = ft3518_read_id(ts);
++	if (ret) {
++		dev_err(&client->dev, "FT3518 chip ID not found\n");
++		goto err_disable_regulator;
++	}
++
++	input = devm_input_allocate_device(&client->dev);
++	if (!input) {
++		ret = -ENOMEM;
++		goto err_disable_regulator;
++	}
++
++	input->name = "FocalTech FT3518 Touchscreen";
++	input->id.bustype = BUS_I2C;
++	input->id.vendor = 0x0e;
++	input->id.product = 0x3518;
++	input->id.version = 0x0001;
++
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, ts->x_max - 1, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, ts->y_max - 1, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++
++	/* Pick up touchscreen-min-x/max-x/swap/inverted from the DT. */
++	touchscreen_parse_properties(input, true, &ts->prop);
++
++	ret = input_mt_init_slots(input, FT3518_MAX_TOUCHES, INPUT_MT_DIRECT);
++	if (ret)
++		goto err_disable_regulator;
++
++	input_set_capability(input, EV_KEY, BTN_TOUCH);
++
++	/*
++	 * Mark the device as a direct touchscreen.  Without this libinput
++	 * classifies it as a touchpad and turns a single finger drag into
++	 * scrolling, so a held finger with a little jitter scrolls the
++	 * view up and down on its own.
++	 */
++	__set_bit(INPUT_PROP_DIRECT, input->propbit);
++
++	ret = input_register_device(input);
++	if (ret)
++		goto err_disable_regulator;
++
++	ts->input = input;
++	cpu_latency_qos_add_request(&ts->qos, PM_QOS_DEFAULT_VALUE);
++
++	device_create_file(&client->dev, &dev_attr_stats);
++
++	INIT_DELAYED_WORK(&ts->release_work, ft3518_release_work);
++
++	irq_flags = irq_get_trigger_type(client->irq);
++	if (irq_flags == IRQF_TRIGGER_NONE)
++		irq_flags = IRQF_TRIGGER_FALLING;
++	ret = devm_request_threaded_irq(&client->dev, client->irq,
++					ft3518_irq_hard, ft3518_irq,
++					irq_flags, client->name, ts);
++	if (ret) {
++		dev_err(&client->dev, "failed to request irq %d: %d\n",
++			client->irq, ret);
++		goto err_disable_regulator;
++	}
++
++	dev_info(&client->dev, "FT3518 touchscreen registered, %ux%u\n",
++		 ts->x_max, ts->y_max);
++
++	return 0;
++
++err_disable_regulator:
++	regulator_disable(ts->avdd);
++	return ret;
++}
++
++static void ft3518_remove(struct i2c_client *client)
++{
++	struct ft3518_ts *ts = i2c_get_clientdata(client);
++
++	disable_irq(client->irq);
++	cancel_delayed_work_sync(&ts->release_work);
++	device_remove_file(&client->dev, &dev_attr_stats);
++	cpu_latency_qos_remove_request(&ts->qos);
++	regulator_disable(ts->avdd);
++}
++
++static int ft3518_suspend(struct device *dev)
++{
++	struct ft3518_ts *ts = dev_get_drvdata(dev);
++	int ret;
++
++	disable_irq(ts->client->irq);
++	cancel_delayed_work_sync(&ts->release_work);
++	cpu_latency_qos_update_request(&ts->qos, PM_QOS_DEFAULT_VALUE);
++	mutex_lock(&ts->lock);
++	ret = ft3518_i2c_write(ts, FT3518_REG_POWER_MODE,
++			       FT3518_POWER_MODE_SLEEP);
++	mutex_unlock(&ts->lock);
++
++	return ret;
++}
++
++static int ft3518_resume(struct device *dev)
++{
++	struct ft3518_ts *ts = dev_get_drvdata(dev);
++
++	ft3518_reset(ts);
++	enable_irq(ts->client->irq);
++
++	return 0;
++}
++
++static const struct dev_pm_ops ft3518_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(ft3518_suspend, ft3518_resume)
++};
++
++static const struct i2c_device_id ft3518_id[] = {
++	{ "ft3518", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, ft3518_id);
++
++static const struct of_device_id ft3518_of_match[] = {
++	{ .compatible = "focaltech,ft3518" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft3518_of_match);
++
++static struct i2c_driver ft3518_driver = {
++	.driver = {
++		.name = "ft3518",
++		.of_match_table = ft3518_of_match,
++		.pm = pm_ptr(&ft3518_pm_ops),
++	},
++	.probe = ft3518_probe,
++	.remove = ft3518_remove,
++	.id_table = ft3518_id,
++};
++module_i2c_driver(ft3518_driver);
++
++MODULE_AUTHOR("atom mainline bring-up");
++MODULE_DESCRIPTION("FocalTech FT3518 touchscreen driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -804,6 +804,15 @@
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called edt-ft5x06.
++
++config TOUCHSCREEN_FT3518
++	tristate "FocalTech FT3518 touchscreen"
++	depends on I2C
++	help
++	  Say Y here if you have a FocalTech FT3518 touchscreen.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called focaltech_ft3518.
+ 
+ config TOUCHSCREEN_RASPBERRYPI_FW
+ 	tristate "Raspberry Pi's firmware base touch screen support"
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -33,6 +33,7 @@
+ obj-$(CONFIG_TOUCHSCREEN_DA9052)	+= da9052_tsi.o
+ obj-$(CONFIG_TOUCHSCREEN_DYNAPRO)	+= dynapro.o
+ obj-$(CONFIG_TOUCHSCREEN_EDT_FT5X06)	+= edt-ft5x06.o
++obj-$(CONFIG_TOUCHSCREEN_FT3518)	+= focaltech_ft3518.o
+ obj-$(CONFIG_TOUCHSCREEN_HAMPSHIRE)	+= hampshire.o
+ obj-$(CONFIG_TOUCHSCREEN_HYCON_HY46XX)	+= hycon-hy46xx.o
+ obj-$(CONFIG_TOUCHSCREEN_GUNZE)		+= gunze.o

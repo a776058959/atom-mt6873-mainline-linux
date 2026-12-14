@@ -1,0 +1,274 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mkdir -p /proc /sys /dev /run /tmp /weston-pkg
+mount -t devtmpfs devtmpfs /dev 2>/dev/null ||
+	mount -t tmpfs tmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null
+[ -c /dev/kmsg ] || mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+
+KMSG=/dev/kmsg
+[ -w "$KMSG" ] || KMSG=/dev/console
+
+log()
+{
+	echo "ATOM-WESTON-V82: $*" > "$KMSG"
+}
+
+value()
+{
+	if [ -r "$1" ]; then
+		head -n 1 "$1" 2>/dev/null
+	else
+		echo unavailable
+	fi
+}
+
+log_file()
+{
+	local file="$1"
+	local prefix="$2"
+	local limit="$3"
+	local line
+
+	if [ ! -r "$file" ]; then
+		log "${prefix}=unavailable"
+		return
+	fi
+
+	tail -n "$limit" "$file" 2>/dev/null |
+		while IFS= read -r line; do
+			log "${prefix}=${line}"
+		done
+}
+
+snapshot()
+{
+	local phase="$1"
+	local connector
+
+	log "phase=$phase"
+	log "kernel=$(value /proc/version)"
+	log "cmdline=$(value /proc/cmdline)"
+	log "card0=$( [ -e /dev/dri/card0 ] && echo present || echo absent )"
+	log "fb0=$( [ -e /dev/fb0 ] && echo present || echo absent )"
+	log "cust_mount=$(grep -q ' /arch ' /proc/mounts && echo mounted || echo absent)"
+	log "package_mount=$(grep -q ' /arch/mnt/weston-pkg ' /proc/mounts && echo mounted || echo absent)"
+	log "mem_available=$(sed -n 's/^MemAvailable:[[:space:]]*//p' /proc/meminfo 2>/dev/null)"
+	connector=/sys/class/drm/card0-DSI-1
+	log "connector_status=$(value "$connector/status") enabled=$(value "$connector/enabled") dpms=$(value "$connector/dpms")"
+	log_file /proc/fb fb 20
+	log_file /proc/interrupts interrupts 180
+	log_file /arch/mnt/weston-runtime/weston-help.log weston_help 180
+	log_file /arch/mnt/weston-runtime/weston-console.log weston_console 180
+	log_file /arch/mnt/weston-runtime/weston.log weston 360
+	log_file /arch/mnt/weston-runtime/seatd.log seatd 120
+	log_file /arch/mnt/weston-runtime/weston-client.log weston_client 120
+	log_file /arch/mnt/weston-runtime/weston-fullscreen.log \
+		weston_fullscreen 120
+	if [ -r /arch/mnt/weston-runtime/drm-state ]; then
+		log_file /arch/mnt/weston-runtime/drm-state drm_state 220
+	fi
+}
+
+log "marker=ATOM-WESTON-V82"
+log "purpose=Weston 15 DRM/Pixman compositor from read-only Arch rootfs"
+snapshot early
+
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+(
+	sleep 180
+	log "watchdog=expired; forcing controlled panic"
+	echo c > /proc/sysrq-trigger 2>/dev/null
+) &
+watchdog_pid=$!
+
+count=0
+while [ ! -b /dev/sdc58 ] && [ "$count" -lt 60 ]; do
+	sleep 1
+	count=$((count + 1))
+done
+log "ufs_cust_wait_seconds=$count"
+if [ ! -b /dev/sdc58 ]; then
+	log "ufs_cust_device=absent"
+	snapshot failed
+	kill "$watchdog_pid" 2>/dev/null
+	echo c > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
+fi
+
+mkdir -p /arch
+mount -t ext4 -o ro,norecovery /dev/sdc58 /arch
+if [ "$?" -ne 0 ]; then
+	log "cust_mount=failed"
+	snapshot failed
+	kill "$watchdog_pid" 2>/dev/null
+	echo c > /proc/sysrq-trigger 2>/dev/null
+	while :; do sleep 60; done
+fi
+log "cust_os=$(tr '\n' ',' < /arch/etc/os-release 2>/dev/null)"
+
+mount -t tmpfs tmpfs /arch/mnt
+mkdir -p /arch/mnt/weston-pkg /arch/mnt/weston-runtime /arch/mnt/cache
+mount --bind /weston-pkg /arch/mnt/weston-pkg
+chmod 0700 /arch/mnt/weston-runtime
+mount -t tmpfs tmpfs /arch/run
+mkdir -p /arch/run/user/0
+chmod 0700 /arch/run/user/0
+mount --bind /proc /arch/proc
+mount --bind /sys /arch/sys
+mount --bind /dev /arch/dev
+log "cust_mount=mounted package_mount=mounted"
+
+export HOME=/root
+export XDG_RUNTIME_DIR=/run/user/0
+export XDG_CACHE_HOME=/mnt/cache
+export XDG_SEAT=seat0
+export LIBSEAT_BACKEND=seatd
+export LD_LIBRARY_PATH=/mnt/weston-pkg/usr/lib
+export PATH=/mnt/weston-pkg/usr/bin:/mnt/weston-pkg/usr/lib/weston:/usr/bin:/bin
+export WESTON_DATA_DIR=/mnt/weston-pkg/usr/share/weston
+export WESTON_MODULE_MAP="drm-backend.so=/mnt/weston-pkg/usr/lib/libweston-15/drm-backend.so;desktop-shell.so=/mnt/weston-pkg/usr/lib/weston/desktop-shell.so;libexec_weston.so=/mnt/weston-pkg/usr/lib/weston/libexec_weston.so;weston-desktop-shell=/mnt/weston-pkg/usr/lib/weston/weston-desktop-shell"
+wayland_socket=/arch/run/user/0/wayland-0
+
+chroot /arch /mnt/weston-pkg/usr/bin/weston --help \
+	> /arch/mnt/weston-runtime/weston-help.log 2>&1
+log "weston_help_status=$?"
+
+SEATD_VTBOUND=0 \
+	chroot /arch /mnt/weston-pkg/usr/bin/seatd -g root -l debug \
+	> /arch/mnt/weston-runtime/seatd.log 2>&1 &
+seatd_pid=$!
+log "seatd_pid=$seatd_pid"
+
+count=0
+while [ ! -S /arch/run/seatd.sock ] && [ "$count" -lt 10 ]; do
+	sleep 1
+	kill -0 "$seatd_pid" 2>/dev/null || break
+	count=$((count + 1))
+done
+log "seatd_socket_wait_seconds=$count"
+log "seatd_alive=$(kill -0 "$seatd_pid" 2>/dev/null && echo yes || echo no)"
+
+log "weston_launch=begin"
+chroot /arch /mnt/weston-pkg/usr/bin/weston \
+	--backend=drm \
+	--renderer=pixman \
+	--drm-device=card0 \
+	--seat=seat0 \
+	--socket=wayland-0 \
+	--continue-without-input \
+	--idle-time=0 \
+	--config=/mnt/weston-pkg/weston.ini \
+	--log=/mnt/weston-runtime/weston.log \
+	> /arch/mnt/weston-runtime/weston-console.log 2>&1 &
+weston_pid=$!
+log "weston_pid=$weston_pid"
+
+count=0
+while [ ! -S "$wayland_socket" ] &&
+	[ "$count" -lt 30 ]; do
+	sleep 1
+	kill -0 "$weston_pid" 2>/dev/null || break
+	count=$((count + 1))
+done
+log "wayland_socket_wait_seconds=$count"
+log "wayland_socket=$( [ -S "$wayland_socket" ] && echo present || echo absent )"
+if kill -0 "$weston_pid" 2>/dev/null; then
+	log "weston_alive=yes"
+else
+	wait "$weston_pid"
+	log "weston_alive=no weston_exit_status=$?"
+fi
+
+fullscreen_pid=
+if [ -S "$wayland_socket" ] &&
+	[ -x /arch/mnt/weston-pkg/usr/bin/weston-fullscreen ]; then
+	WAYLAND_DISPLAY=wayland-0 \
+	XDG_RUNTIME_DIR=/run/user/0 \
+		chroot /arch /mnt/weston-pkg/usr/bin/weston-fullscreen -f \
+		> /arch/mnt/weston-runtime/weston-fullscreen.log 2>&1 &
+	fullscreen_pid=$!
+	log "weston_fullscreen_pid=$fullscreen_pid"
+	sleep 2
+	if kill -0 "$fullscreen_pid" 2>/dev/null; then
+		log "weston_fullscreen_alive=yes"
+		sleep 10
+		snapshot fullscreen-15s
+		kill "$fullscreen_pid" 2>/dev/null
+		sleep 1
+		kill -9 "$fullscreen_pid" 2>/dev/null
+		wait "$fullscreen_pid" 2>/dev/null
+		log "weston_fullscreen_phase=complete"
+		fullscreen_pid=
+	else
+		wait "$fullscreen_pid"
+		log "weston_fullscreen_alive=no weston_fullscreen_exit_status=$?"
+		fullscreen_pid=
+	fi
+fi
+
+client_pid=
+if [ -S "$wayland_socket" ] &&
+	[ -x /arch/mnt/weston-pkg/usr/bin/weston-simple-shm ]; then
+	WAYLAND_DISPLAY=wayland-0 \
+	XDG_RUNTIME_DIR=/run/user/0 \
+		chroot /arch /mnt/weston-pkg/usr/bin/weston-simple-shm \
+		> /arch/mnt/weston-runtime/weston-client.log 2>&1 &
+	client_pid=$!
+	log "weston_simple_shm_pid=$client_pid"
+	sleep 5
+	if kill -0 "$client_pid" 2>/dev/null; then
+		log "weston_simple_shm_alive=yes"
+	else
+		wait "$client_pid"
+		log "weston_simple_shm_alive=no weston_simple_shm_exit_status=$?"
+		client_pid=
+	fi
+fi
+
+if [ -n "$client_pid" ]; then
+	sleep 25
+	cp /sys/kernel/debug/dri/0/state /arch/mnt/weston-runtime/drm-state 2>/dev/null
+	snapshot animation-30s
+	sleep 30
+	cp /sys/kernel/debug/dri/0/state /arch/mnt/weston-runtime/drm-state 2>/dev/null
+	snapshot animation-60s
+else
+	log "weston_clients=not_started"
+	sleep 10
+	snapshot failed
+fi
+
+if [ -n "$client_pid" ]; then
+	kill "$client_pid" 2>/dev/null
+	sleep 1
+	kill -9 "$client_pid" 2>/dev/null
+fi
+if [ -n "$fullscreen_pid" ]; then
+	kill "$fullscreen_pid" 2>/dev/null
+	sleep 1
+	kill -9 "$fullscreen_pid" 2>/dev/null
+fi
+kill "$weston_pid" 2>/dev/null
+sleep 2
+kill -9 "$weston_pid" 2>/dev/null
+kill "$seatd_pid" 2>/dev/null
+sleep 1
+kill -9 "$seatd_pid" 2>/dev/null
+log "weston_stopped"
+snapshot stopped
+
+kill "$watchdog_pid" 2>/dev/null
+log "watchdog=cancelled"
+log "forcing one controlled panic to preserve the Weston diagnostic log"
+echo c > /proc/sysrq-trigger 2>/dev/null
+
+while :; do
+	sleep 60
+done

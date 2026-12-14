@@ -1,0 +1,831 @@
+#!/bin/busybox sh
+# ============================================================================
+#  atom P2 initramfs v15   —  Redmi 10X 5G (M2004J7AC / MT6875 / MIUI 4.14 内核)
+#
+#  v7 相对 v6 的三处关键改动（v6 实测「rootfs 找到了但接不下去」）：
+#
+#   A) 用 chroot 取代 switch_root
+#        · v6 的 switch_root 需要 mount --move /dev，而 /dev 一搬走，
+#          日志设备路径 /dev/block/by-name/cust 就没了 → 之后的日志全部静默失败
+#        · chroot 只改本进程的根：initramfs 与后台救援串口 shell 原样保留，
+#          systemd 起不来时随时能从串口回去查（switch_root 会把旧根丢掉）
+#
+#   B) 日志设备节点建在「新根里面」（/logblk），chroot 前后同一路径都能写
+#
+#   C) 交班给 /p2-stage2.sh（跑在 Arch 里、PID 1），由它逐步打点后再 exec systemd
+#        · 这样「Arch 内部」的启动过程也能落进永久日志
+#
+#  原厂内核的三个硬约束依旧成立：
+#    CONFIG_DEVTMPFS 未启用 → /dev 由本脚本挂 tmpfs 并手工 mknod
+#    CONFIG_VT       未启用 → 屏幕无文本控制台（留给自编译内核的 fbcon）
+#    CONFIG_SQUASHFS 未启用 → rootfs 只能用 ext4
+# ============================================================================
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+/bin/busybox --install -s /bin 2>/dev/null
+
+# ---------- 永久日志（cust 分区尾部裸偏移，128 字节一条记录）--------------------
+#   cust = 1,080,033,280 字节；Arch 的 ext4 只占前 943,718,400 字节，
+#   所以从这里往后写不会碰到文件系统。读取方式（Android 侧）：
+#     dd if=/dev/block/by-name/cust bs=128 skip=7372800 count=512 of=/data/local/tmp/p2log.bin
+#   槽位分配：0..255 = initramfs 阶段；256..511 = stage2（Arch 内部）
+LOGBASE=7372800            # 943718400 / 128
+LOGCNT_SLOT=7373312       # 943718400 + 64KiB，落在文件系统之外
+LOGDEV=/dev/block/by-name/cust
+LOGN=0
+lograw() {
+    [ -b "$LOGDEV" ] || return 0
+    printf '%-128.128s' "I|$*" | dd of="$LOGDEV" bs=128 seek=$((LOGBASE+LOGN)) conv=notrunc 2>/dev/null
+    LOGN=$((LOGN+1))
+}
+L() { echo "P2MARK $*" > /dev/kmsg 2>/dev/null; lograw "$*"; }
+
+log_init() {
+    dd if=/dev/zero of="$LOGDEV" bs=128 seek=$LOGBASE count=512 conv=notrunc 2>/dev/null
+    prev=$(dd if="$LOGDEV" bs=128 skip=$LOGCNT_SLOT count=1 2>/dev/null | tr -dc '0-9' | head -c 6)
+    prev=${prev:-0}
+    bootn=$((prev+1))
+    printf 'BOOT%s' "$bootn" | dd of="$LOGDEV" bs=128 seek=$LOGCNT_SLOT conv=notrunc 2>/dev/null
+    LOGN=0
+    L "=== atom P2 initramfs v15  BOOT#$bootn ==="
+}
+
+# ---------- 1. proc / sys / dev ------------------------------------------------
+mkdir -p /proc /sys /dev /tmp /run /newroot /mnt/data /logs
+mount -t proc  none /proc 2>/dev/null && echo "P2MARK proc ok" > /dev/kmsg 2>/dev/null
+mount -t sysfs none /sys  2>/dev/null
+
+LOGREADY=0
+if [ -b "$LOGDEV" ]; then LOGREADY=1; fi
+
+if grep -q " /dev " /proc/mounts 2>/dev/null; then
+    :
+else
+    mount -t tmpfs -o mode=0755,nosuid none /dev 2>/dev/null
+fi
+[ -e /dev/kmsg ] || mknod /dev/kmsg c 1 11 2>/dev/null
+if echo "P2MARK init v7 start" >/dev/kmsg 2>/dev/null; then
+    exec 1>/dev/kmsg 2>/dev/kmsg
+fi
+
+mkdir -p /dev/pts /dev/shm /dev/dri /dev/block/by-name /dev/input /dev/graphics /dev/mqueue
+mount -t devpts none /dev/pts 2>/dev/null
+mount -t tmpfs  none /tmp     2>/dev/null
+mount -t tmpfs  none /run     2>/dev/null
+mount -t tmpfs  none /dev/shm 2>/dev/null
+mount -t mqueue none /dev/mqueue 2>/dev/null
+
+# ---------- 2. 手工建 /dev（原厂内核没有 devtmpfs）-----------------------------
+[ -e /dev/null ] || mknod /dev/null c 1 3 2>/dev/null
+for n in zero:1:5 full:1:7 random:1:8 urandom:1:9 kmsg:1:11 tty:5:0 console:5:1 ptmx:5:2 tty0:4:0 tty1:4:1 ttyS0:4:64 fb0:29:0; do
+    name=${n%%:*}; rest=${n#*:}
+    [ -e "/dev/$name" ] || mknod "/dev/$name" c "${rest%%:*}" "${rest##*:}" 2>/dev/null
+done
+[ -e /dev/dri/card0 ]       || mknod /dev/dri/card0       c 226 0   2>/dev/null
+[ -e /dev/dri/renderD128 ]  || mknod /dev/dri/renderD128  c 226 128 2>/dev/null
+for i in 0 1 2 3 4 5 6 7; do
+    [ -e "/dev/loop$i" ] || mknod "/dev/loop$i" b 7 "$i" 2>/dev/null
+done
+[ -e /dev/graphics/fb0 ] || ln -sf /dev/fb0 /dev/graphics/fb0 2>/dev/null
+[ -e /dev/fd ]           || ln -sf /proc/self/fd /dev/fd 2>/dev/null
+
+i=0
+while [ $i -lt 60 ]; do
+    [ -e /sys/class/block/sdc1 ] && break
+    i=$((i+1)); sleep 0.25 2>/dev/null || sleep 1
+done
+for d in /sys/class/block/*; do
+    n=${d##*/}
+    [ -r "$d/dev" ] || continue
+    v=$(cat "$d/dev" 2>/dev/null); [ -n "$v" ] || continue
+    [ -e "/dev/$n" ] || mknod "/dev/$n" b "${v%%:*}" "${v##*:}" 2>/dev/null
+    pn=$(sed -n 's/^PARTNAME=//p' "$d/uevent" 2>/dev/null)
+    [ -n "$pn" ] && ln -sf "/dev/$n" "/dev/block/by-name/$pn" 2>/dev/null
+done
+# /dev/block/by-name 建好之后日志才可能可用
+if [ "$LOGREADY" = "0" ] && [ -b "$LOGDEV" ]; then
+    log_init
+    L "block: $(ls /sys/class/block 2>/dev/null | tr '\n' ' ' | head -c 300)"
+    L "by-name: $(ls /dev/block/by-name 2>/dev/null | tr '\n' ' ' | head -c 300)"
+    L "kernel: $(cat /proc/version 2>/dev/null)"
+    L "bootreason: $(sed -n 's/.*androidboot.bootreason=\([^ ]*\).*/\1/p' /proc/cmdline)"
+fi
+
+# ---------- 3. 安全网：清掉 misc 的 BCB ---------------------------------------
+if [ -b /dev/block/by-name/misc ]; then
+    dd if=/dev/zero of=/dev/block/by-name/misc bs=4096 count=2 conv=notrunc 2>/dev/null \
+        && L "misc BCB 已清零（失败也不会再进无限重启）" || L "!! misc 清零失败"
+fi
+
+# ---------- 4. USB gadget：ACM 串口 + RNDIS -----------------------------------
+mount -t configfs none /sys/kernel/config 2>/dev/null && L "configfs mounted"
+G=/sys/kernel/config/usb_gadget/g1
+gadget_ok=0
+if [ -d /sys/kernel/config/usb_gadget ]; then
+    mkdir -p "$G" 2>/dev/null
+    # 1d6b:0104 = Linux 标准 gadget ID（不能用 18d1:d00d，那是 fastboot 的 PID，
+    # Windows 会把 Android bootloader 驱动绑上去，拿不到 COM 口）
+    echo 0x1d6b > "$G/idVendor"  2>/dev/null
+    echo 0x0104 > "$G/idProduct" 2>/dev/null
+    mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" 2>/dev/null
+    echo "atom-p2-007"   > "$G/strings/0x409/serialnumber" 2>/dev/null
+    echo "dsh"           > "$G/strings/0x409/manufacturer" 2>/dev/null
+    echo "atom-p2-linux" > "$G/strings/0x409/product"      2>/dev/null
+    echo "acm+rndis"     > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null
+    echo 500             > "$G/configs/c.1/MaxPower" 2>/dev/null
+    # Windows 10 认 RNDIS 需要 IAD 复合声明(0xEF/0x02/0x01) + MS OS 描述符里的 RNDIS
+    # 兼容 ID；缺了它们 Windows 会绑上 usbrndis6 但初始化返回 0xC0000001（代码 10）。
+    echo 0xEF > "$G/bDeviceClass"    2>/dev/null
+    echo 0x02 > "$G/bDeviceSubClass" 2>/dev/null
+    echo 0x01 > "$G/bDeviceProtocol" 2>/dev/null
+    mkdir -p "$G/os_desc" 2>/dev/null
+    echo 1       > "$G/os_desc/use"           2>/dev/null
+    echo 0xcd    > "$G/os_desc/b_vendor_code" 2>/dev/null
+    echo MSFT100 > "$G/os_desc/qw_sign"       2>/dev/null
+    for f in acm.GS0 rndis.usb0; do
+        mkdir -p "$G/functions/$f" 2>/dev/null
+        ln -sf "$G/functions/$f" "$G/configs/c.1/" 2>/dev/null
+    done
+    mkdir -p "$G/functions/rndis.usb0/os_desc/interface.rndis" 2>/dev/null
+    echo RNDIS   > "$G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id" 2>/dev/null
+    echo 5162001 > "$G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id" 2>/dev/null
+    ln -sf "$G/configs/c.1" "$G/os_desc" 2>/dev/null
+    # 固定 MAC：Windows 对全 0 或组播 MAC 的 RNDIS 设备会拒绝启动
+    echo "02:1a:11:00:00:01" > "$G/functions/rndis.usb0/dev_addr"  2>/dev/null
+    echo "02:1a:11:00:00:02" > "$G/functions/rndis.usb0/host_addr" 2>/dev/null
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+    L "UDC=${UDC:-none}"
+    if [ -n "$UDC" ]; then
+        echo "$UDC" > "$G/UDC" 2>/dev/null && gadget_ok=1 && L "USB gadget bound -> $UDC"
+    fi
+    # ★ 新内核上 UDC/角色切换可能晚一点才就绪 —— 重试几次再判定
+    # ★★ 但更常见、也更致命的是：**插着数据线开机时 MTK 走「充电器优先」路径，
+    #    USB PHY 根本不初始化** → /sys/class/udc 永远不出现，光等着没用。
+    #    实测：运行时对平台驱动 mtu3_phone 做一次 unbind→bind，设备立刻就能枚举出来
+    #    （不用物理拔插数据线）。所以这里在等不到 UDC 时主动重初始化控制器。
+    i=0
+    while [ "$gadget_ok" != "1" ] && [ $i -lt 8 ]; do
+        sleep 5; i=$((i+1))
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+        if [ -n "$UDC" ]; then
+            echo "$UDC" > "$G/UDC" 2>/dev/null && gadget_ok=1 && L "USB gadget 第 $i 次重试后绑定成功 -> $UDC"
+            break
+        fi
+        L "等 UDC 中... 第 ${i} 次（udc=none）"
+        if [ $i -ge 2 ]; then
+            D=/sys/bus/platform/drivers/mtu3_phone
+            if [ -d "$D" ]; then
+                for dev in $D/*/; do
+                    n=$(basename "$dev")
+                    [ -e "$D/unbind" ] || continue
+                    echo "$n" > "$D/unbind" 2>/dev/null
+                    sleep 2
+                    echo "$n" > "$D/bind" 2>/dev/null
+                    L "USB 控制器重初始化: mtu3_phone/$n"
+                done
+                sleep 3
+                UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+                [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>/dev/null && gadget_ok=1 && L "重初始化后绑定成功 -> $UDC"
+            else
+                L "!! 没有 mtu3_phone 平台驱动，无法重初始化"
+            fi
+        fi
+    done
+
+    # ---------- 4.1 回滚保护：任何"主机不认"都退回已知可用配置 ----------
+    # 判据用 /sys/class/udc/<udc>/state == configured（主机真的完成枚举+配置），
+    # 而不是 bind 成功。串口是唯一访问通道，绝不能因为加功能把它弄丢。
+    # 回滚目标 = 上一版验证可用的组合：acm+rndis、无 IAD、无 OS 描述符。
+    rb=0
+    if [ "${gadget_ok}" != "1" ] || [ -z "${UDC}" ]; then
+        L "!! gadget 未能绑定（udc=${UDC:-none}）→ 需要回滚"
+        rb=1
+    elif [ -r "/sys/class/udc/${UDC}/state" ]; then
+        j=0; st=""
+        while [ ${j} -lt 10 ]; do
+            sleep 1; j=$((j+1))
+            st=$(cat "/sys/class/udc/${UDC}/state" 2>/dev/null)
+            [ "${st}" = "configured" ] && break
+        done
+        L "UDC state=${st}"
+        [ "${st}" = "configured" ] || { L "!! 主机没有配置这个 gadget → 需要回滚"; rb=1; }
+    else
+        L "UDC state 不可读 —— 无法判定，保留当前配置"
+    fi
+
+    if [ "${rb}" = "1" ] && [ -n "${UDC}" ]; then
+        L "回滚到已知可用配置（acm+rndis / 无 IAD / 无 OS 描述符）"
+        # 顺序很重要：configfs 在 gadget 已绑定时拒绝改设备描述符(EBUSY)，
+        # 而这里错误都被 2>/dev/null 吞掉 —— 必须先 unbind，再改，再重绑。
+        echo "" > "${G}/UDC" 2>/dev/null
+        sleep 1
+        echo 0    > "${G}/os_desc/use"     2>/dev/null
+        echo 0x00 > "${G}/bDeviceClass"    2>/dev/null
+        echo 0x00 > "${G}/bDeviceSubClass" 2>/dev/null
+        echo 0x00 > "${G}/bDeviceProtocol" 2>/dev/null
+        rm -f "${G}/os_desc/c.1" 2>/dev/null
+        sleep 1
+        if echo "${UDC}" > "${G}/UDC" 2>/dev/null; then
+            j=0; st2=""
+            while [ ${j} -lt 10 ]; do
+                sleep 1; j=$((j+1))
+                st2=$(cat "/sys/class/udc/${UDC}/state" 2>/dev/null)
+                [ "${st2}" = "configured" ] && break
+            done
+            L "回滚后 state=${st2}"
+            if [ "$st2" = "configured" ]; then
+                gadget_ok=1
+            else
+                # 交回下方"无限重试"段：先 unbound，让它能重新写 UDC
+                echo "" > "$G/UDC" 2>/dev/null
+                gadget_ok=0
+                L "!! 回滚后主机仍未配置 -> 交给下方无限重试（拔插数据线可恢复）"
+            fi
+        else
+            L "!! 回滚重绑也失败 —— 只能靠下一次重启进 Android"
+        fi
+    fi
+else
+    L "!! configfs usb_gadget 不可用"
+fi
+sleep 2
+ma=$(sed -n 's/^ *\([0-9]\{1,\}\) ttyGS$/\1/p' /proc/devices 2>/dev/null | head -1)
+[ -n "$ma" ] && { [ -e /dev/ttyGS0 ] || mknod /dev/ttyGS0 c "$ma" 0 2>/dev/null; L "ttyGS0 major=$ma"; }
+
+# ============================================================================
+# ★★ 自愈：USB 控制台起不来就自动重启回 Android
+#
+# 为什么必须有这段：如果 gadget 绑不上（比如新内核的 UDC/角色切换没就绪），
+# 我们既没有串口控制台、又没人能手动重启手机 —— 手机会一直卡在这里，
+# 而 misc 里若还留着 boot-recovery 标记就会变成"黑屏循环"。
+# 有了它，最坏情况也只是"自己重启回 Android"，本喵再从 Android 侧读
+# cust 分区尾部的永久日志（偏移 943718400）分析原因。
+# 注意：此刻 misc 已经在上面第 3 节被清零，所以重启会正常进 Android。
+# ============================================================================
+if [ "$gadget_ok" != "1" ]; then
+    # ★★ 改为无限重试，绝不自动重启。
+    #    原来的"自愈重启"是设计缺陷：插着线重启时 USB 不枚举 → 自愈 → 重启回 Android
+    #    → 手机在 Linux 里待不住，用户永远看不到控制台。
+    #    现在改成每 10 秒重试一次 UDC/控制器重初始化，一直等下去；
+    #    用户任何时候拔插数据线，gadget 都能绑上并给出控制台。
+    L "======================================================"
+    L "!! USB gadget 未绑定 —— 进入无限重试模式（不再自动重启）"
+    L "!! 拔插一次数据线即可让 USB 重新枚举"
+    L "======================================================"
+    n=0
+    while [ "$gadget_ok" != "1" ]; do
+        n=$((n+1))
+        sleep 10
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+        if [ -n "$UDC" ]; then
+            echo "$UDC" > "$G/UDC" 2>/dev/null && gadget_ok=1 && L "第 $n 次重试后绑定成功 -> $UDC"
+            break
+        fi
+        # 每 3 次做一轮控制器重初始化
+        if [ $((n % 3)) -eq 0 ]; then
+            for drv in usb_phy_generic mtk_phy mtu3_phone; do
+                D=/sys/bus/platform/drivers/$drv
+                [ -d "$D" ] || continue
+                for dev in $D/*/; do
+                    dd=$(basename "$dev")
+                    [ -e "$D/unbind" ] || continue
+                    echo "$dd" > "$D/unbind" 2>/dev/null
+                    sleep 1
+                    echo "$dd" > "$D/bind" 2>/dev/null
+                done
+            done
+            L "已做第 $((n / 3)) 轮 USB 控制器重初始化"
+        fi
+        [ $((n % 6)) -eq 0 ] && L "仍在等待 USB（第 $n 次重试，udc=none）"
+    done
+fi
+
+# 后台救援串口 shell：chroot 之后它仍留在 initramfs 里，是永久的后路
+if [ -c /dev/ttyGS0 ] && [ "$gadget_ok" = "1" ]; then
+    L "救援串口 shell 已挂 /dev/ttyGS0"
+    setsid sh -c 'while true; do sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1; sleep 1; done' &
+fi
+if [ "$gadget_ok" = "1" ]; then
+    for IF in usb0 usb1 eth0; do
+        [ -e "/sys/class/net/$IF" ] && ifconfig "$IF" 192.168.42.1 netmask 255.255.255.0 up 2>/dev/null && \
+            L "$IF = 192.168.42.1/24"
+    done
+fi
+
+# ---------- 5. 找 rootfs ------------------------------------------------------
+try_root() {
+    [ -b "$1" ] || return 1
+    mkdir -p /newroot
+    umount /newroot 2>/dev/null
+    if mount -t ext4 -o rw "$1" /newroot 2>/dev/null; then
+        if [ -x /newroot/usr/lib/systemd/systemd ] || [ -x /newroot/sbin/init ]; then
+            L "[ok] $2 上是可启动 rootfs（$1）"
+            return 0
+        fi
+        L "[!] $2 挂上了但不是 rootfs：$(ls /newroot 2>/dev/null | head -8 | tr '\n' ' ')"
+        umount /newroot 2>/dev/null
+    else
+        L "[!] $2 挂载失败（$1）"
+    fi
+    return 1
+}
+
+ROOTSRC=""
+if [ -b /dev/block/by-name/userdata ]; then
+    if mount -t ext4 -o rw /dev/block/by-name/userdata /mnt/data 2>/dev/null; then
+        L "userdata 已挂载"
+        if [ -f /mnt/data/arch/rootfs.img ]; then
+            if losetup /dev/loop0 /mnt/data/arch/rootfs.img 2>/dev/null; then
+                try_root /dev/loop0 "userdata 镜像" && ROOTSRC=/dev/loop0
+                [ -z "$ROOTSRC" ] && losetup -d /dev/loop0 2>/dev/null
+            fi
+        else
+            L "/data 上没有 arch/rootfs.img"
+        fi
+    else
+        L "!! userdata 挂载失败"
+    fi
+fi
+[ -z "$ROOTSRC" ] && { try_root /dev/block/by-name/cust "cust 分区" && ROOTSRC=/dev/block/by-name/cust; }
+
+if [ -z "$ROOTSRC" ]; then
+    L "=========== 救援模式（没有可启动 rootfs）==========="
+    while true; do
+        [ -c /dev/ttyGS0 ] && sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 || sleep 5
+    done
+fi
+
+# ---------- 6. 交接准备（全部在 chroot 之前完成，不做任何 mount --move）---------
+# 6.1 日志设备节点建在「新根里面」→ chroot 前后同一路径都能写
+rm -f /newroot/logblk 2>/dev/null
+real=$(readlink -f "$ROOTSRC" 2>/dev/null)
+if [ -n "$real" ]; then
+    mm=$(cat "/sys/class/block/${real##*/}/dev" 2>/dev/null)
+    if [ -n "$mm" ]; then
+        if mknod /newroot/logblk b "${mm%%:*}" "${mm##*:}" 2>/dev/null; then
+            chmod 600 /newroot/logblk 2>/dev/null
+            L "日志节点 /newroot/logblk = $mm"
+        else
+            L "!! /newroot/logblk 创建失败"
+        fi
+    fi
+fi
+
+# 6.2 把 busybox 复制进新根（Arch 里没有 busybox，stage2 需要它）
+mkdir -p /newroot/.p2 2>/dev/null
+if cp /bin/busybox /newroot/.p2/busybox 2>/dev/null; then
+    chmod 755 /newroot/.p2/busybox 2>/dev/null
+    L "busybox 已复制到 /.p2/busybox"
+else
+    L "!! busybox 复制失败"
+fi
+
+# 6.3 新根的 /dev
+#     · 自编译内核有 devtmpfs → 把 initramfs 的 /dev（就是 devtmpfs）搬过去，
+#       这样 /dev/tty1（屏幕）、/dev/urandom 等动态节点齐全，systemd 也才正常
+#     · 原厂内核没有 devtmpfs → 只能挂 tmpfs + 手工 mknod 那几个节点
+#       （注意：搬走 /dev 之后 LOGDEV=/dev/block/by-name/... 就失效了，
+#         所以后面阶段改用新根里的 /logblk 写日志）
+if grep -q devtmpfs /proc/filesystems 2>/dev/null; then
+    # ★ 挂一个「全新的 devtmpfs」到新根，而不是把 initramfs 的 /dev 搬过去。
+    #   原因（实测）：initramfs 里的 /dev 很可能是我们手工挂的 tmpfs
+    #   （只 mknod 了 null/zero/tty/kmsg 等少数静态节点），搬过去之后
+    #   新根就缺 /dev/tty1（fbcon 要用）、/dev/ttyGS0（串口）、动态块设备等，
+    #   systemd 也会因为 /dev 不完整而在极早期卡住（实测 /run/systemd 都没建出来）。
+    #   新建 devtmpfs 由内核自动填充全部设备节点，这才是正确做法。
+    if mount -t devtmpfs -o mode=0755,nosuid none /newroot/dev 2>/dev/null; then
+        L "新根 /dev = 新建的 devtmpfs（完整动态节点）"
+    elif mount --move /dev /newroot/dev 2>/dev/null; then
+        L "新根 /dev = 搬移过来的（fallback）"
+    elif mount --bind /dev /newroot/dev 2>/dev/null; then
+        L "新根 /dev = 绑定过来的（fallback）"
+    else
+        L "!! devtmpfs 挂到新根失败"
+    fi
+else
+    if mount -t tmpfs -o mode=0755,nosuid none /newroot/dev 2>/dev/null; then
+        L "新根 /dev = tmpfs（原厂内核无 devtmpfs）"
+    else
+        L "!! 新根 /dev tmpfs 失败"
+    fi
+    mkdir -p /newroot/dev/pts /newroot/dev/shm /newroot/dev/dri /newroot/dev/block /newroot/dev/input /newroot/dev/graphics 2>/dev/null
+    for n in null:1:3 zero:1:5 full:1:7 random:1:8 urandom:1:9 kmsg:1:11 tty:5:0 console:5:1 ptmx:5:2; do
+        name=${n%%:*}; rest=${n#*:}
+        [ -e "/newroot/dev/$name" ] || mknod "/newroot/dev/$name" c "${rest%%:*}" "${rest##*:}" 2>/dev/null
+    done
+    [ -e /newroot/dev/dri/card0 ] || mknod /newroot/dev/dri/card0 c 226 0 2>/dev/null
+    [ -e /newroot/dev/fb0 ]       || mknod /newroot/dev/fb0 c 29 0 2>/dev/null
+fi
+L "新根 /dev: $(ls /newroot/dev 2>/dev/null | tr '\n' ' ' | head -c 200)"
+
+# ---------- 6.8 ★★ 彻底的 USB 重新初始化（治「插线重启后 Windows 认不到」）------
+# 现象：插着数据线重启后，内核里 gadget 绑好了，但 Windows 端看不到设备，
+#       必须物理拔插一次。实测**只重绑 mtu3_phone 无效**（当时设备本来就枚举着，
+#       是假阳性）。所以这里做成彻底版：先解绑 gadget，再按「PHY 先、控制器后」
+#       的顺序重绑所有相关平台驱动，最后重绑 gadget；并循环多次。
+usb_deep_reinit() {
+    echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null
+    sleep 1
+    for drv in usb_phy_generic mtk_phy usb_ipsleep usb_boost_manager mtu3_phone; do
+        D=/sys/bus/platform/drivers/$drv
+        [ -d "$D" ] || continue
+        for dev in $D/*/; do
+            n=$(basename "$dev")
+            [ -e "$D/unbind" ] || continue
+            echo "$n" > "$D/unbind" 2>/dev/null
+            sleep 1
+            echo "$n" > "$D/bind" 2>/dev/null
+            L "USB 重初始化: $drv/$n"
+        done
+    done
+    sleep 2
+    UDC2=$(ls /sys/class/udc 2>/dev/null | head -1)
+    if [ -n "$UDC2" ]; then
+        echo "$UDC2" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null && L "gadget 重绑 -> $UDC2"
+    else
+        L "!! 重初始化后仍无 UDC"
+    fi
+}
+if [ -d /sys/bus/platform/drivers/mtu3_phone ]; then
+    L "安排 USB 彻底重初始化（开机后 5 轮，间隔 60s）"
+    setsid sh -c '
+        for n in 1 2 3 4 5; do
+            sleep 60
+            echo "P2USB deep-reinit #$n" > /dev/kmsg 2>/dev/null
+            echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null
+            sleep 1
+            for drv in usb_phy_generic mtk_phy usb_ipsleep usb_boost_manager mtu3_phone; do
+                D=/sys/bus/platform/drivers/$drv
+                [ -d "$D" ] || continue
+                for dev in $D/*/; do
+                    dd=$(basename "$dev")
+                    [ -e "$D/unbind" ] || continue
+                    echo "$dd" > "$D/unbind" 2>/dev/null
+                    sleep 1
+                    echo "$dd" > "$D/bind" 2>/dev/null
+                done
+            done
+            sleep 2
+            U=$(ls /sys/class/udc 2>/dev/null | head -1)
+            [ -n "$U" ] && echo "$U" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null
+        done
+        echo "P2USB deep-reinit done" > /dev/kmsg 2>/dev/null
+    ' &
+fi
+
+# 6.4 写第二阶段脚本（跑在 Arch 里，PID 1）
+#     只在「不存在」时生成 —— 这样以后可以直接在 cust 里改它，不必重刷 boot.img。
+#     （v7 每次开机覆盖，导致 cust 侧的修改全部失效）
+# v4 起改成按版本标记部署：cust 侧脚本只要带 'stage2 v7' 标记就不会被覆盖，
+# 否则每次刷入新 initramfs 都会自动把新版推上去（无需 adb）。
+if ! grep -q 'stage2 v7' /newroot/p2-stage2.sh 2>/dev/null; then
+cat > /newroot/p2-stage2.sh <<'S2EOF'
+#!/bin/sh
+# ============================================================================
+#  atom P2 第二阶段 bring-up v6
+#
+#  v6 相对 v5 的新增（都是被现实教出来的）：
+#   A) ★ 控制台双保险：外层循环拉起内层循环。之前 USB 重绑会销毁 ttyGS0，
+#      把救援 shell 的循环一起带走 → 手机活着但没人读串口 → 彻底失联。
+#   B) ★ 日志回传：把状态写进 initramfs 挂好的「日志盘」/lun1.img（FAT），
+#      Windows 侧能直接当 U 盘读 → 即使没有串口控制台也能看到手机内部情况。
+#   C) 建 /dev/block/by-name 软链（devtmpfs 不会自动建这些名字）。
+#
+#  走 systemd 的条件：存在 /p2-use-systemd。
+# ============================================================================
+BB=/.p2/busybox
+BASE=7372800
+N=256
+log2() {
+    printf '%-128.128s' "S2|$*" | $BB dd of=/logblk bs=128 seek=$((BASE+N)) conv=notrunc 2>/dev/null
+    N=$((N+1))
+    echo "P2S2 $*" > /dev/kmsg 2>/dev/null
+}
+
+# ---- 建 /dev/block/by-name（devtmpfs 只给 /dev/sdcNN，不给这些名字）----
+mklink_blk() {
+    $BB mkdir -p /dev/block/by-name 2>/dev/null
+    for d in /sys/class/block/*; do
+        n=${d##*/}
+        v=$($BB cat "$d/dev" 2>/dev/null); [ -n "$v" ] || continue
+        [ -e "/dev/$n" ] || $BB mknod "/dev/$n" b "${v%%:*}" "${v##*:}" 2>/dev/null
+        p=$($BB sed -n 's/^PARTNAME=//p' "$d/uevent" 2>/dev/null)
+        [ -n "$p" ] && $BB ln -sf "/dev/$n" "/dev/block/by-name/$p" 2>/dev/null
+    done
+}
+
+# ---- 把状态写进日志盘（Windows 侧可读）----
+report_to_lun1() {
+    [ -f /lun1.img ] || { log2 "没有 /lun1.img，跳过日志回传"; return 0; }
+    $BB mkdir -p /mnt/log 2>/dev/null
+    $BB umount /mnt/log 2>/dev/null
+    if $BB mount -t vfat -o loop /lun1.img /mnt/log 2>/dev/null; then
+        {
+            echo "=== atom P2 status ==="
+            echo "kernel : $($BB cat /proc/version 2>/dev/null)"
+            echo "date   : $($BB date 2>/dev/null)"
+            echo "uptime : $($BB cat /proc/uptime 2>/dev/null)"
+            echo ""
+            echo "--- 进程 ---"
+            $BB ps aux 2>/dev/null | $BB head -25
+            echo ""
+            echo "--- 挂载 ---"
+            $BB cat /proc/mounts 2>/dev/null
+            echo ""
+            echo "--- 内核日志尾部（systemd 也写这里）---"
+            $BB dmesg 2>/dev/null | $BB tail -120
+            echo ""
+            echo "--- /p2-kmsg.txt ---"
+            $BB cat /p2-kmsg.txt 2>/dev/null | $BB tail -80
+            echo ""
+            echo "--- 永久日志（cust 尾部 300 条）---"
+            $BB dd if=/dev/block/by-name/cust bs=128 skip=7372800 count=300 2>/dev/null | $BB tr -d '\000'
+        } > /mnt/log/p2-status.txt 2>/dev/null
+        $BB cp /p2-kmsg.txt /mnt/log/p2-kmsg.txt 2>/dev/null
+        $BB sync
+        $BB umount /mnt/log 2>/dev/null
+        log2 "状态已写入日志盘 /mnt/log/p2-status.txt"
+    else
+        log2 "日志盘挂载失败"
+    fi
+}
+
+# ---- 自愈：解绑 gadget → 尽量进 fastboot → 重启 ----
+selfheal_to_fastboot() {
+    log2 "自愈：准备回 FASTBOOT（$1）"
+    report_to_lun1
+    if [ -w /sys/kernel/config/usb_gadget/g1/UDC ]; then
+        echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null
+        log2 "已解绑 UDC"
+    fi
+    if [ -b /dev/block/by-name/misc ]; then
+        printf 'bootonce-bootloader' | $BB dd of=/dev/block/by-name/misc bs=1 conv=notrunc 2>/dev/null
+        log2 "已写 BCB=bootonce-bootloader"
+    fi
+    $BB sync
+    if [ -x /p2reboot ]; then
+        log2 "调用 /p2reboot bootloader"
+        /p2reboot bootloader
+    fi
+    log2 "退路：busybox reboot -f"
+    $BB reboot -f
+    while true; do $BB sleep 30; done
+}
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+log2 "=== stage2 v7 start pid=$$ ==="
+log2 "kernel=$($BB cat /proc/version 2>/dev/null | $BB head -c 90)"
+log2 "devtmpfs=$($BB grep -c devtmpfs /proc/filesystems 2>/dev/null) tty1=$([ -e /dev/tty1 ] && echo yes || echo no) devcount=$($BB ls /dev 2>/dev/null | $BB wc -l)"
+log2 "dev_is=$($BB grep ' /dev ' /proc/mounts 2>/dev/null | $BB head -c 60)"
+
+$BB mount -t proc  proc  /proc 2>/dev/null; log2 "mount /proc rc=$?"
+$BB mount -t sysfs sys   /sys  2>/dev/null; log2 "mount /sys rc=$?"
+$BB mount -t tmpfs tmpfs /run  2>/dev/null; log2 "mount /run rc=$?"
+$BB mkdir -p /run/lock /dev/pts /dev/shm 2>/dev/null
+$BB mount -t devpts devpts /dev/pts 2>/dev/null; log2 "mount /dev/pts rc=$?"
+$BB mount -t tmpfs tmpfs /tmp 2>/dev/null
+$BB hostname atom 2>/dev/null
+mklink_blk
+log2 "by-name 数量=$($BB ls /dev/block/by-name 2>/dev/null | $BB wc -l)"
+
+# ============================================================================
+# ★★ 自动刷机（免 adb / 免串口 / 免人工）
+#    U 盘里同时存在 do-update 标记和 update.img 时，把 update.img 刷进 recovery，
+#    然后删掉标记（不会自重启，所以不会循环），下次开机就用新镜像。
+#    这样以后本喵只需要往 U 盘放文件，不再需要用户帮忙。
+# ============================================================================
+if [ -f /lun0.img ] && [ -b /dev/block/by-name/recovery ]; then
+    $BB mkdir -p /mnt/up 2>/dev/null
+    if $BB mount -t vfat -o loop /lun0.img /mnt/up 2>/dev/null; then
+        if [ -f /mnt/up/do-update ] && [ -f /mnt/up/update.img ]; then
+            SZ=$($BB ls -l /mnt/up/update.img 2>/dev/null | $BB awk '{print $5}')
+            log2 "自动刷机：update.img ${SZ:-?} 字节 → recovery"
+            $BB dd if=/mnt/up/update.img of=/dev/block/by-name/recovery bs=1M 2>/dev/null
+            $BB sync
+            $BB rm -f /mnt/up/do-update 2>/dev/null
+            $BB sync
+            log2 "自动刷机完成（已删 do-update 标记，下次开机生效）"
+        fi
+        $BB umount /mnt/up 2>/dev/null
+    fi
+fi
+
+# ---- kmsg 落盘探针 ----
+setsid $BB sh -c '
+    while true; do
+        /.p2/busybox dmesg 2>/dev/null | /.p2/busybox tail -400 > /p2-kmsg.txt 2>/dev/null
+        /.p2/busybox sleep 3
+    done
+' &
+log2 "kmsg 落盘探针已启动"
+
+# ============================================================================
+# ★★ 日志回传：持续把状态写进「日志盘」/lun1.img（FAT），Windows 侧当 U 盘读。
+#    这样即使串口被抢、屏幕看不清、systemd 起不来，本喵也能从 Windows 看到
+#    手机内部发生了什么（包括 systemd 自己写进 kmsg 的报错）。
+# ============================================================================
+start_report_loop() {
+    setsid $BB sh -c '
+        while true; do
+            if [ -f /lun1.img ]; then
+                /.p2/busybox mkdir -p /mnt/log 2>/dev/null
+                if /.p2/busybox mount -t vfat -o loop /lun1.img /mnt/log 2>/dev/null; then
+                    {
+                        echo "=== atom P2 status (report loop) ==="
+                        echo "uptime : $(/.p2/busybox cat /proc/uptime 2>/dev/null)"
+                        echo "systemd: $(/usr/bin/systemctl is-system-running 2>&1 | head -1)"
+                        echo ""
+                        echo "--- 内核日志尾部（systemd 写这里）---"
+                        /.p2/busybox dmesg 2>/dev/null | /.p2/busybox tail -250
+                        echo ""
+                        echo "--- 进程 ---"
+                        /.p2/busybox ps aux 2>/dev/null | /.p2/busybox head -25
+                    } > /mnt/log/p2-status.txt 2>/dev/null
+                    /.p2/busybox cp /p2-kmsg.txt /mnt/log/p2-kmsg.txt 2>/dev/null
+                    /.p2/busybox sync
+                    /.p2/busybox umount /mnt/log 2>/dev/null
+                fi
+            fi
+            /.p2/busybox sleep 10
+        done
+    ' &
+    log2 "日志回传循环已启动（写 /lun1.img）"
+}
+start_report_loop
+
+# ---- 清场：干掉 initramfs 的救援串口 shell ----
+log2 "清场前: $($BB ps 2>/dev/null | $BB grep ttyGS0 | $BB grep -v grep | $BB awk '{print $1}' | $BB tr '\n' ' ')"
+for p in $($BB ps 2>/dev/null | $BB grep ttyGS0 | $BB grep -v grep | $BB awk '{print $1}'); do
+    $BB kill -9 "$p" 2>/dev/null
+done
+$BB pkill -9 -x -f "sh -i" 2>/dev/null
+$BB sleep 1
+log2 "清场后残留: $($BB ps 2>/dev/null | $BB grep ttyGS0 | $BB grep -v grep | $BB wc -l) 个"
+
+# ============================================================================
+#  ★ 控制台双保险：外层循环负责把内层循环重新拉起来。
+#    内层循环里每次都要先确认 /dev/ttyGS0 存在（USB 重绑后节点可能短暂消失），
+#    这样即使 tty 被销毁，外层也能在它回来后重新挂上 shell。
+# ============================================================================
+start_console_watchdog() {
+    setsid $BB sh -c '
+        while true; do
+            setsid /.p2/busybox sh -c "
+                while true; do
+                    if [ -c /dev/ttyGS0 ]; then
+                        /bin/bash -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                    fi
+                    /.p2/busybox sleep 2
+                done
+            "
+            /.p2/busybox sleep 3
+        done
+    ' &
+    log2 "控制台双保险循环已启动"
+}
+
+# ---- 走哪条路 ----
+if [ -e /p2-use-systemd ]; then
+    log2 "发现 /p2-use-systemd → 走 systemd"
+
+    # 条件救援 shell：60 秒后 systemd 仍未就绪 → 拉起控制台
+    setsid $BB sh -c '
+        /.p2/busybox sleep 60
+        st=$(/usr/bin/systemctl is-system-running 2>/dev/null)
+        case "$st" in
+            running|degraded|starting|maintenance|initializing) exit 0 ;;
+        esac
+        printf "%-128.128s" "RESCUE|systemd 未就绪 state=[$st] → 拉起义援控制台" | /.p2/busybox dd of=/logblk bs=128 seek=$((7372800+490)) conv=notrunc 2>/dev/null
+        echo "P2RESCUE systemd 未就绪 [$st] → 救援 shell" > /dev/kmsg 2>/dev/null
+        while true; do
+            if [ -c /dev/ttyGS0 ]; then
+                /bin/bash -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            fi
+            /.p2/busybox sleep 2
+        done
+    ' &
+
+    export SYSTEMD_LOG_TARGET=kmsg
+    export SYSTEMD_LOG_LEVEL=debug
+    export TERM=vt100
+
+    # ★★ 让 systemd 不要占用串口。systemd 会给 ttyGS0 起 serial-getty，
+    #    结果它和我们的救援 shell 抢同一个 tty —— 每个字符各拿一半，
+    #    实测命令全被打散（"id" 变成 "i"），完全没法用。
+    #    把这两个 getty 掩掉，串口就只归救援 shell。
+    $BB mkdir -p /etc/systemd/system 2>/dev/null
+    for u in serial-getty@ttyGS0.service serial-getty@ttyS0.service getty@ttyGS0.service; do
+        $BB ln -sf /dev/null "/etc/systemd/system/$u" 2>/dev/null
+    done
+    log2 "已掩掉串口 getty（serial-getty@ttyGS0 等）"
+
+    exec /usr/lib/systemd/systemd
+    log2 "!! systemd 返回了（exec 失败）"
+    selfheal_to_fastboot "systemd exec 失败"
+fi
+
+# ---- 非 systemd 路径（已知可用）----
+log2 "非 systemd 模式"
+for i in usb0 usb1 eth0; do
+    if [ -e /sys/class/net/$i ]; then
+        $BB ifconfig $i 192.168.42.1 netmask 255.255.255.0 up 2>/dev/null && log2 "$i = 192.168.42.1/24"
+    fi
+done
+/usr/bin/ssh-keygen -A >/dev/null 2>&1
+$BB mkdir -p /run/sshd
+/usr/bin/sshd 2>/dev/null; log2 "sshd rc=$?"
+
+start_console_watchdog
+log2 "bring-up 完成，进入主循环"
+while true; do
+    $BB ps 2>/dev/null | $BB grep -q "[s]shd" || /usr/bin/sshd 2>/dev/null
+    $BB sleep 20
+done
+S2EOF
+chmod 755 /newroot/p2-stage2.sh 2>/dev/null && L "p2-stage2.sh 已部署(v7)" || L "!! p2-stage2.sh 写入失败"
+else
+    L "p2-stage2.sh 已是 v7（保留）"
+fi
+
+# ★ 真正被执行的是 /p2-nosys.sh（cust 里的 /sbin/init 是包装脚本，最终 exec 它），
+#   所以这一份必须单独保证是 v4 —— 与 stage2 的版本检查彼此独立。
+if ! grep -q 'stage2 v7' /newroot/p2-nosys.sh 2>/dev/null; then
+    cp /newroot/p2-stage2.sh /newroot/p2-nosys.sh 2>/dev/null \
+        && chmod 755 /newroot/p2-nosys.sh 2>/dev/null \
+        && L "p2-nosys.sh 已同步为 v7" || L "!! p2-nosys.sh 同步失败"
+else
+    L "p2-nosys.sh 已是 v7（保留）"
+fi
+
+# p2reboot：带原因重启（自愈回 fastboot 用）
+cp /bin/p2reboot /newroot/p2reboot 2>/dev/null \
+    && chmod 755 /newroot/p2reboot 2>/dev/null \
+    && L "p2reboot 已就位" || L "!! p2reboot 部署失败"
+
+# 6.5 写一份启动信息到新根（Android 侧 mount cust 也能读）
+{
+    echo "=== atom P2 boot (v15) ==="
+    echo "kernel : $(cat /proc/version 2>/dev/null)"
+    echo "rootfs : $ROOTSRC"
+    echo "gadget : ok=$gadget_ok  udc=$(ls /sys/class/udc 2>/dev/null | head -1)"
+    echo "log    : cust 尾部裸偏移 943718400 起，128B/条；initramfs 0..255，stage2 256..511"
+} > /newroot/p2-boot.log 2>/dev/null && L "p2-boot.log 已写入新根"
+
+# 6.6 写权限自检：ext4 若被挂成只读，systemd 必然起不来
+if touch /newroot/.p2-wtest 2>/dev/null; then
+    rm -f /newroot/.p2-wtest 2>/dev/null
+    L "rootfs 可写 ✓"
+else
+    L "!! rootfs 只读 —— ext4 可能因错误回退只读"
+fi
+
+# 6.7 USB 大容量存储：双向文件通道（v14 新增）---------------------------------
+# 为什么要在 initramfs 阶段就把 MSC 挂好：
+#   以前是进了 Linux 之后再往 gadget 里加 mass_storage，那必须重绑 UDC，
+#   而重绑会把串口 tty 一起销毁 —— 实测把救援 shell 的循环也带走了，
+#   结果手机还活着但没人读串口，本喵就再也进不去了。
+#   现在开机就把两个 LUN 挂上，全程不需要重绑：
+#     lun0 = 传输盘（Windows 写 → 手机读），用来送镜像
+#     lun1 = 日志盘（手机写 → Windows 读），用来把手机日志带回 Windows
+if [ "$gadget_ok" = "1" ] && [ -d /newroot ]; then
+    LUN0=/newroot/lun0.img
+    LUN1=/newroot/lun1.img
+    if [ ! -f "$LUN0" ]; then
+        dd if=/dev/zero of="$LUN0" bs=1M count=64 2>/dev/null
+        mkfs.vfat -n ATOMXFER "$LUN0" >/dev/null 2>&1
+    fi
+    if [ ! -f "$LUN1" ]; then
+        dd if=/dev/zero of="$LUN1" bs=1M count=32 2>/dev/null
+        mkfs.vfat -n ATOMLOG "$LUN1" >/dev/null 2>&1
+    fi
+    MS=$G/functions/mass_storage.0
+    mkdir -p "$MS" 2>/dev/null
+    # ★ lun.1 必须显式 mkdir —— configfs 不会自动建 LUN 目录。
+    #   之前漏了这一步，导致日志盘从来没出现过（Windows 上只看到 ATOMXFER）。
+    mkdir -p "$MS/lun.0" "$MS/lun.1" 2>/dev/null
+    echo "$LUN0" > "$MS/lun.0/file" 2>/dev/null
+    echo 1       > "$MS/lun.0/removable" 2>/dev/null
+    echo 0       > "$MS/lun.0/ro" 2>/dev/null
+    echo "$LUN1" > "$MS/lun.1/file" 2>/dev/null
+    echo 1       > "$MS/lun.1/removable" 2>/dev/null
+    echo 0       > "$MS/lun.1/ro" 2>/dev/null
+    ln -sf "$MS" "$G/configs/c.1/" 2>/dev/null
+    # 重绑一次让 mass_storage 生效 —— 此刻串口 shell 还没起，重绑没有损失
+    echo "" > "$G/UDC" 2>/dev/null
+    sleep 2
+    echo "$UDC" > "$G/UDC" 2>/dev/null
+    L "MSC 已挂：lun0=$LUN0  lun1=$LUN1（日志盘）"
+    ma2=$(sed -n 's/^ *\([0-9]\{1,\}\) ttyGS$/\1/p' /proc/devices 2>/dev/null | head -1)
+    [ -n "$ma2" ] && { [ -e /dev/ttyGS0 ] || mknod /dev/ttyGS0 c "$ma2" 0 2>/dev/null; }
+fi
+
+# ---------- 7. 交班：chroot + exec stage2（不做 mount --move，旧根保留）----------
+L "chroot /newroot /p2-stage2.sh  (PID 1 交给 Arch)"
+sync
+export TERM=vt100
+exec chroot /newroot /p2-stage2.sh
+L "!! chroot 失败，回落救援模式"
+while true; do
+    [ -c /dev/ttyGS0 ] && sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 || sleep 5
+done

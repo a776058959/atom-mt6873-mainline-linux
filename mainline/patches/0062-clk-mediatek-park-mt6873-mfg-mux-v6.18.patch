@@ -1,0 +1,80 @@
+diff --git a/drivers/clk/mediatek/clk-mt6873.c b/drivers/clk/mediatek/clk-mt6873.c
+--- a/drivers/clk/mediatek/clk-mt6873.c
++++ b/drivers/clk/mediatek/clk-mt6873.c
+@@ -29,7 +29,9 @@
+ #include <dt-bindings/clock/mt6873-clk.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/clk.h>
+ #include <linux/of.h>
++#include <linux/of_clk.h>
+ #include <linux/platform_device.h>
+ 
+ #include "clk-gate.h"
+@@ -391,6 +393,38 @@
+ 	       of_device_is_compatible(of_root, "mediatek,mt6875");
+ }
+ 
++/*
++ * The MFG PLL must not change rate while mfg_pll_sel is driven by it.
++ * Park the mux on mfg_ref_sel->clk26m for the update, matching the vendor
++ * clock switch sequence. The notifier is registered on mfg_pll_sel and fires
++ * when a consumer such as Panfrost changes its rate through the clock tree.
++ */
++static int clk_mt6873_reg_mfg_mux_notifier(struct device *dev,
++					   struct clk_hw *mfg_mux_hw)
++{
++	struct mtk_mux_nb *mfg_mux_nb;
++	int i;
++
++	if (!mfg_mux_hw || !mfg_mux_hw->clk)
++		return -EINVAL;
++
++	mfg_mux_nb = devm_kzalloc(dev, sizeof(*mfg_mux_nb), GFP_KERNEL);
++	if (!mfg_mux_nb)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(top_muxes); i++)
++		if (top_muxes[i].id == CLK_TOP_MUX_MFG_PLL)
++			break;
++	if (i == ARRAY_SIZE(top_muxes))
++		return -EINVAL;
++
++	mfg_mux_nb->ops = top_muxes[i].ops;
++	mfg_mux_nb->bypass_index = 0; /* mfg_ref_sel -> clk26m */
++
++	return devm_mtk_clk_mux_notifier_register(
++		dev, mfg_mux_hw->clk, mfg_mux_nb);
++}
++
+ static int clk_mt6873_probe(struct platform_device *pdev)
+ {
+ 	const struct mt6873_clk_desc *desc;
+@@ -437,6 +471,27 @@
+ 					     desc->num_gate_clks, clk_data);
+ 		if (ret)
+ 			goto unregister_muxes;
++	}
++
++	if (desc == &topck_desc) {
++		struct clk *mfg_ref, *mfg_ref_parent;
++
++		mfg_ref = clk_data->hws[CLK_TOP_MUX_MFG_REF]->clk;
++		mfg_ref_parent = of_clk_get(node, 0);
++		if (IS_ERR(mfg_ref_parent)) {
++			ret = PTR_ERR(mfg_ref_parent);
++			goto unregister_gates;
++		}
++
++		ret = clk_set_parent(mfg_ref, mfg_ref_parent);
++		clk_put(mfg_ref_parent);
++		if (ret)
++			goto unregister_gates;
++
++		ret = clk_mt6873_reg_mfg_mux_notifier(
++			&pdev->dev, clk_data->hws[CLK_TOP_MUX_MFG_PLL]);
++		if (ret)
++			goto unregister_gates;
+ 	}
+ 
+ 	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);

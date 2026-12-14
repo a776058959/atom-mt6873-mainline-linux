@@ -1,0 +1,241 @@
+diff --git a/drivers/cpufreq/Kconfig.arm b/drivers/cpufreq/Kconfig.arm
+index 9be0503..e6ceaeb 100644
+--- a/drivers/cpufreq/Kconfig.arm
++++ b/drivers/cpufreq/Kconfig.arm
+@@ -278,3 +278,11 @@ config ARM_PXA2xx_CPUFREQ
+ 	  This add the CPUFreq driver support for Intel PXA2xx SOCs.
+ 
+ 	  If in doubt, say N.
++
++config MT6873_DIRECT_CPUFREQ
++	bool "MediaTek MT6873 direct-register cpufreq"
++	depends on ARM64 && OF && CPU_FREQ
++	help
++	  Program ARMPLL_LL / CKDIV1_LL directly using the vendor register
++	  formula, bypassing clk_set_rate() and the MCUPM firmware path.
++	  Phase 1 supports cpu0-3 only with three low OPPs.
+\ No newline at end of file
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 681d687..9583d2a 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -107,3 +107,4 @@ obj-$(CONFIG_LOONGSON3_CPUFREQ)		+= loongson3_cpufreq.o
+ obj-$(CONFIG_SH_CPU_FREQ)		+= sh-cpufreq.o
+ obj-$(CONFIG_SPARC_US2E_CPUFREQ)	+= sparc-us2e-cpufreq.o
+ obj-$(CONFIG_SPARC_US3_CPUFREQ)		+= sparc-us3-cpufreq.o
++obj-$(CONFIG_MT6873_DIRECT_CPUFREQ)	+= mt6873-direct-cpufreq.o
+\ No newline at end of file
+diff --git a/drivers/cpufreq/mt6873-direct-cpufreq.c b/drivers/cpufreq/mt6873-direct-cpufreq.c
+new file mode 100644
+index 0000000..d6c7d52
+--- /dev/null
++++ b/drivers/cpufreq/mt6873-direct-cpufreq.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6873 direct-register cpufreq driver.
++ *
++ * The mainline mtk_pll pcw_chg fallback wedges clk_set_rate() on this SoC and
++ * the vendor DVFS path goes through MCUPM/RPMSG firmware.  This driver instead
++ * programs ARMPLL_LL_CON1 / CKDIV1_LL_CFG with the exact formula from vendor
++ * mtk_cpufreq_platform.c (MT6873 Android 4.14), bypassing both.
++ *
++ * Phase 1: LL cluster (cpu0-3), low OPPs only, PLL-only (no regulator writes)
++ * to stay within the boot-time voltage until hardware behaviour is confirmed.
++ */
++#include <linux/bits.h>
++#include <linux/cpufreq.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++
++#define APMIXED_PHYS		0x1000c000UL
++#define APMIXED_SIZE		0x3000
++#define MCUCFG_PHYS		0x0c530000UL
++#define MCUCFG_SIZE		0x10000
++
++/* vendor mtk_cpufreq_platform.c:41,45 (apmixed_base + off / mcucfg_base + off) */
++#define ARMPLL_LL_CON1		0x20c
++#define CKDIV1_LL_CFG		0xa2a0
++
++#define CON1_DDS_MASK		GENMASK(21, 0)
++#define CON1_POSDIV_SHIFT	24
++#define CON1_POSDIV_MASK	GENMASK(26, 24)
++#define CON1_CHG		BIT(31)
++
++#define CKDIV_SEL_SHIFT		17
++#define CKDIV_SEL_MASK		GENMASK(21, 17)
++#define CKDIV_SEL_DIV1		8
++#define CKDIV_MUX_SHIFT		9
++#define CKDIV_MUX_MASK		GENMASK(10, 9)
++#define CKDIV_MUX_ARMPLL	1
++
++#define PLL_SETTLE_TIME		20	/* us */
++#define POS_SETTLE_TIME		1	/* us */
++
++/* three low OPPs: FY table freq (opp_table.h:32-34) + posdiv (opp_tbl_method_LL_FY) */
++static const struct {
++	unsigned int khz;
++	unsigned int posdiv;	/* 1, 2, 4 -> con1 sel 0, 1, 2 */
++} ll_opps[] = {
++	{  756000, 2 },
++	{  650000, 4 },
++	{  500000, 4 },
++};
++
++static void __iomem *apmixed;
++static void __iomem *mcucfg;
++static struct cpufreq_frequency_table ft[4];
++
++static inline u32 dds_calc(u32 khz)
++{
++	/* vendor _cpu_dds_calc(): ((khz/1000) << 14) / 26, 64-bit widened */
++	return (u32)((((u64)(khz / 1000)) << 14) / 26);
++}
++
++/* vendor _cpu_freq_calc(): dds*26/16384*1000, then /2^posdiv_sel */
++static u32 readback_khz(void)
++{
++	u32 con1 = readl(apmixed + ARMPLL_LL_CON1);
++	u32 dds = con1 & CON1_DDS_MASK;
++	u32 posdiv_sel = (con1 & CON1_POSDIV_MASK) >> CON1_POSDIV_SHIFT;
++	u64 khz = (((u64)dds * 26ULL) >> 14) * 1000ULL;
++
++	if (posdiv_sel < 4)
++		khz >>= posdiv_sel;
++	/* CKDIV is pinned to /1 (sel 8) by this driver, no further division */
++	return (u32)khz;
++}
++
++static unsigned int mt6873_get(unsigned int cpu)
++{
++	return apmixed && mcucfg ? readback_khz() : 0;
++}
++
++static void pin_mux_and_clkdiv(void)
++{
++	u32 ckdiv = readl(mcucfg + CKDIV1_LL_CFG);
++
++	/* mux -> ARMPLL (bit 10:9 = 1); clkdiv -> /1 (bit 21:17 = 8) */
++	ckdiv &= ~(CKDIV_MUX_MASK | CKDIV_SEL_MASK);
++	ckdiv |= CKDIV_MUX_ARMPLL << CKDIV_MUX_SHIFT;
++	ckdiv |= CKDIV_SEL_DIV1 << CKDIV_SEL_SHIFT;
++	writel(ckdiv, mcucfg + CKDIV1_LL_CFG);
++}
++
++static int mt6873_target_index(struct cpufreq_policy *policy, unsigned int index)
++{
++	unsigned int khz, vco, dds, posdiv_sel;
++	u32 con1;
++
++	if (!apmixed || !mcucfg)
++		return -ENODEV;
++	if (index >= ARRAY_SIZE(ll_opps))
++		return -EINVAL;
++
++	khz = ll_opps[index].khz;
++	/* DDS is computed on the VCO: target * posdiv (vendor _cpu_freq_calc inverse) */
++	vco = khz * ll_opps[index].posdiv;
++	dds = dds_calc(vco);
++
++	/* 1. write DDS + CHG (vendor adjust_armpll_dds, platform.c:293-315) */
++	con1 = readl(apmixed + ARMPLL_LL_CON1);
++	con1 &= ~CON1_DDS_MASK;
++	con1 |= dds & CON1_DDS_MASK;
++	writel(con1 | CON1_CHG, apmixed + ARMPLL_LL_CON1);
++	udelay(PLL_SETTLE_TIME);
++
++	/* 2. postdiv: 1->0, 2->1, 4->2 (vendor adjust_posdiv :317-328) */
++	posdiv_sel = ll_opps[index].posdiv == 4 ? 2 :
++		     ll_opps[index].posdiv == 2 ? 1 : 0;
++	con1 = readl(apmixed + ARMPLL_LL_CON1);
++	con1 &= ~CON1_POSDIV_MASK;
++	con1 |= posdiv_sel << CON1_POSDIV_SHIFT;
++	writel(con1, apmixed + ARMPLL_LL_CON1);
++	udelay(POS_SETTLE_TIME);
++
++	pr_info("mt6873-direct: target=%u vco=%u dds=0x%x posdiv_sel=%u con1=0x%08x readback=%u\n",
++		khz, vco, dds, posdiv_sel,
++		readl(apmixed + ARMPLL_LL_CON1), readback_khz());
++	return 0;
++}
++
++static int mt6873_init(struct cpufreq_policy *policy)
++{
++	if (cpumask_first(policy->cpus) >= 4)
++		return -ENODEV;	/* phase 1: LL cluster only */
++
++	policy->freq_table = ft;
++	policy->cpuinfo.min_freq = ll_opps[ARRAY_SIZE(ll_opps) - 1].khz;
++	policy->cpuinfo.max_freq = ll_opps[0].khz;
++	policy->min = policy->cpuinfo.min_freq;
++	policy->max = policy->cpuinfo.max_freq;
++	policy->cur = readback_khz();
++	return 0;
++}
++
++static struct cpufreq_driver mt6873_driver = {
++	.name		= "mt6873-direct",
++	.init		= mt6873_init,
++	.verify		= cpufreq_generic_frequency_table_verify,
++	.get		= mt6873_get,
++	.target_index	= mt6873_target_index,
++};
++
++static int __init mt6873_direct_init(void)
++{
++	struct platform_device *pdev;
++	int i, ret;
++
++	apmixed = ioremap(APMIXED_PHYS, APMIXED_SIZE);
++	mcucfg = ioremap(MCUCFG_PHYS, MCUCFG_SIZE);
++	if (!apmixed || !mcucfg) {
++		ret = -ENOMEM;
++		goto err_unmap;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(ll_opps); i++) {
++		ft[i].flags = 0;
++		ft[i].frequency = ll_opps[i].khz;
++	}
++	ft[ARRAY_SIZE(ll_opps)].frequency = CPUFREQ_TABLE_END;
++
++	pin_mux_and_clkdiv();
++	pr_info("mt6873-direct: probed boot readback=%u kHz con1=0x%08x ckdiv=0x%08x (PLL-only, no regulator writes)\n",
++		readback_khz(), readl(apmixed + ARMPLL_LL_CON1),
++		readl(mcucfg + CKDIV1_LL_CFG));
++
++	pdev = platform_device_register_simple("mt6873-direct-cpufreq", -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		ret = PTR_ERR(pdev);
++		goto err_unmap;
++	}
++	ret = cpufreq_register_driver(&mt6873_driver);
++	if (ret) {
++		platform_device_unregister(pdev);
++		goto err_unmap;
++	}
++	return 0;
++
++err_unmap:
++	if (apmixed)
++		iounmap(apmixed);
++	if (mcucfg)
++		iounmap(mcucfg);
++	return ret;
++}
++
++static void __exit mt6873_direct_exit(void)
++{
++	cpufreq_unregister_driver(&mt6873_driver);
++	iounmap(apmixed);
++	iounmap(mcucfg);
++}
++
++module_init(mt6873_direct_init);
++module_exit(mt6873_direct_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MT6873 direct ARM PLL cpufreq (LL cluster, PLL-only bring-up)");

@@ -1,0 +1,12 @@
+diff --git a/drivers/clk/mediatek/clk-mt6873.c b/drivers/clk/mediatek/clk-mt6873.c
+--- a/drivers/clk/mediatek/clk-mt6873.c
++++ b/drivers/clk/mediatek/clk-mt6873.c
+@@ -158,8 +158,6 @@
+ static const char * const mfg_ref_parents[] = {
+ 	"clk26m",
+ 	"clk26m",
+-	"univpll_d6",
+-	"mainpll_d5_d2",
+ };
+ 
+ static const char * const mfg_pll_parents[] = {

@@ -1,0 +1,51 @@
+diff --git a/drivers/mfd/mt6358-irq.c b/drivers/mfd/mt6358-irq.c
+index 0372e30..6b353ae 100644
+--- a/drivers/mfd/mt6358-irq.c
++++ b/drivers/mfd/mt6358-irq.c
+@@ -132,16 +132,24 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
+ static void pmic_irq_dump(struct mt6397_chip *chip, const char *phase)
+ {
+ 	struct pmic_irq_data *irqd = chip->irq_data;
+-	unsigned int i, j, en_reg, val;
++	unsigned int i, j, en_reg, sta_reg, val, sta, top;
++
++	if (!regmap_read(chip->regmap, irqd->top_int_status_reg, &top))
++		dev_info(chip->dev, "%s top_status=%04x\n", phase, top);
+ 
+ 	for (i = 0; i < irqd->num_top; i++) {
+ 		for (j = 0; j < irqd->pmic_ints[i].num_int_regs; j++) {
+ 			en_reg = irqd->pmic_ints[i].en_reg +
+ 				 irqd->pmic_ints[i].en_reg_shift * j;
++			sta_reg = irqd->pmic_ints[i].sta_reg +
++				  irqd->pmic_ints[i].sta_reg_shift * j;
+ 			if (regmap_read(chip->regmap, en_reg, &val))
+ 				continue;
+-			dev_info(chip->dev, "%s top=%u reg=%u en=%04x\n",
+-				 phase, i, j, val);
++			if (regmap_read(chip->regmap, sta_reg, &sta))
++				continue;
++			dev_info(chip->dev,
++				 "%s top=%u reg=%u en=%04x sta=%04x\n",
++				 phase, i, j, val, sta);
+ 		}
+ 	}
+ }
+@@ -221,6 +229,9 @@ static void mt6358_irq_sp_handler(struct mt6397_chip *chip,
+ 		if (!irq_status)
+ 			continue;
+ 
++		dev_info(chip->dev, "sp top=%u sta_reg=%04x status=%04x\n",
++			 top_gp, sta_reg, irq_status);
++
+ 		status = irq_status;
+ 		do {
+ 			j = __ffs(status);
+@@ -255,6 +266,8 @@ static irqreturn_t mt6358_irq_handler(int irq, void *data)
+ 		return IRQ_NONE;
+ 	}
+ 
++	dev_info(chip->dev, "irq top_status=%04x\n", top_irq_status);
++
+ 	for (i = 0; i < irqd->num_top; i++) {
+ 		bit = BIT(irqd->pmic_ints[i].top_offset);
+ 		if (top_irq_status & bit) {
