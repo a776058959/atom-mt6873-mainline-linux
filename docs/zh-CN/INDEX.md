@@ -31,16 +31,34 @@
 
 ## 已全文翻译
 
+<!-- memory:已翻译 21 篇 -->
+
+> 共 **21 篇**全文翻译，覆盖全部英文正文文档。
+> `PITFALLS.md`（24 条红线）原文即中文，见 [../20-pitfalls/PITFALLS.md](../20-pitfalls/PITFALLS.md)。
+
 | 中文版 | 英文原文 | 内容 |
 |---|---|---|
-| [ci/README.md](ci/README.md) | [ci/README.md](../../ci/README.md) | 仅 recovery 打包链路、boot header v2 参数、刷机规矩 |
-| [BASELINE.md](docs/00-overview/BASELINE.md) | [BASELINE.md](../../docs/00-overview/BASELINE.md) | 基线、已验证能力、三条硬限制 |
-| [DVFS-26MHZ-SECURE-WORLD.md](docs/20-pitfalls/DVFS-26MHZ-SECURE-WORLD.md) | [原文](../../docs/20-pitfalls/DVFS-26MHZ-SECURE-WORLD.md) | 八条 AP 侧路径全失败及其根因 |
-| [UBOOT-AS-LK-PAYLOAD.md](docs/20-pitfalls/UBOOT-AS-LK-PAYLOAD.md) | [原文](../../docs/20-pitfalls/UBOOT-AS-LK-PAYLOAD.md) | OF_SEPARATE、缺 clocks、厂商 PHY/IPPC |
-| [INIT-CRLF.md](docs/20-pitfalls/INIT-CRLF.md) | [原文](../../docs/20-pitfalls/INIT-CRLF.md) | init 带 CR → 127 → panic |
-| [PATCH-HUNK.md](docs/20-pitfalls/PATCH-HUNK.md) | [原文](../../docs/20-pitfalls/PATCH-HUNK.md) | hunk 头不可手改 |
-
-> `PITFALLS.md`（24 条红线）**原文就是中文**，直接读：[../20-pitfalls/PITFALLS.md](../20-pitfalls/PITFALLS.md)
+| [README.md](ci/README.md) | [原文](../../ci/README.md) | 仅 recovery 打包链路、boot header v2 参数、刷机规矩 |
+| [BASELINE.md](docs/00-overview/BASELINE.md) | [原文](../00-overview/BASELINE.md) | 基线、已验证能力、三条硬限制 |
+| [PATCHES.md](docs/00-overview/PATCHES.md) | [原文](../00-overview/PATCHES.md) | 97 个补丁的分组清单 |
+| [PRETEST-2026-11-20.md](docs/00-overview/PRETEST-2026-11-20.md) | [原文](../00-overview/PRETEST-2026-11-20.md) | 正式移植前的预测试，bootimg 参数来源 |
+| [STATUS.md](docs/00-overview/STATUS.md) | [原文](../00-overview/STATUS.md) | 分阶段（Stage A/B/C0/C1/C2/C2B）验证记录 |
+| [VALIDATION-HISTORY.md](docs/00-overview/VALIDATION-HISTORY.md) | [原文](../00-overview/VALIDATION-HISTORY.md) | 每条结论对应的 CI run 与产物 SHA256 |
+| [PROJECT-STATUS-2026-11-26.md](docs/00-overview/history/PROJECT-STATUS-2026-11-26.md) | [原文](../00-overview/history/PROJECT-STATUS-2026-11-26.md) | 11-26 状态快照（序列号已脱敏） |
+| [DVFS-26MHZ-SECURE-WORLD.md](docs/20-pitfalls/DVFS-26MHZ-SECURE-WORLD.md) | [原文](../20-pitfalls/DVFS-26MHZ-SECURE-WORLD.md) | 八条 AP 侧路径全失败及其根因 |
+| [UBOOT-AS-LK-PAYLOAD.md](docs/20-pitfalls/UBOOT-AS-LK-PAYLOAD.md) | [原文](../20-pitfalls/UBOOT-AS-LK-PAYLOAD.md) | OF_SEPARATE、缺 clocks、厂商 PHY/IPPC |
+| [INIT-CRLF.md](docs/20-pitfalls/INIT-CRLF.md) | [原文](../20-pitfalls/INIT-CRLF.md) | init 带 CR → 127 → panic |
+| [PATCH-HUNK.md](docs/20-pitfalls/PATCH-HUNK.md) | [原文](../20-pitfalls/PATCH-HUNK.md) | hunk 头不可手改 |
+| [STAGE-B.md](docs/30-subsystems/display/STAGE-B.md) | [原文](../30-subsystems/display/STAGE-B.md) | 面板 probe 绑定成功 |
+| [STAGE-C0.md](docs/30-subsystems/display/STAGE-C0.md) | [原文](../30-subsystems/display/STAGE-C0.md) | SMI 节点调整后编译与 dtb 检查通过 |
+| [STAGE-C1.md](docs/30-subsystems/display/STAGE-C1.md) | [原文](../30-subsystems/display/STAGE-C1.md) | DSI/PHY 时钟与电源域点亮 |
+| [STAGE-C2.md](docs/30-subsystems/display/STAGE-C2.md) | [原文](../30-subsystems/display/STAGE-C2.md) | 首次出画面 |
+| [STAGE-C2B.md](docs/30-subsystems/display/STAGE-C2B.md) | [原文](../30-subsystems/display/STAGE-C2B.md) | C2B 阶段完整排查记录 |
+| [VENDOR-ARCH-DISPLAY-ROUTE.md](docs/30-subsystems/display/VENDOR-ARCH-DISPLAY-ROUTE.md) | [原文](../30-subsystems/display/VENDOR-ARCH-DISPLAY-ROUTE.md) | 厂商显示通路架构（mtkfb→DRM 对应） |
+| [I2C0.md](docs/30-subsystems/i2c/I2C0.md) | [原文](../30-subsystems/i2c/I2C0.md) | I²C0 控制器点亮 |
+| [GPU-PREREQUISITES.md](docs/30-subsystems/iommu-gpu/GPU-PREREQUISITES.md) | [原文](../30-subsystems/iommu-gpu/GPU-PREREQUISITES.md) | Panfrost 跑起来的前置条件清单 |
+| [SYSTEMD-ROOTFS.md](docs/30-subsystems/userspace/SYSTEMD-ROOTFS.md) | [原文](../30-subsystems/userspace/SYSTEMD-ROOTFS.md) | systemd rootfs 方案 |
+| [SOURCE-NOTES.md](docs/40-references/vendor-dts/xiaomi-redmi10x-058d3f7/SOURCE-NOTES.md) | [原文](../40-references/vendor-dts/xiaomi-redmi10x-058d3f7/SOURCE-NOTES.md) | 厂商源码摘录的来源与校验说明 |
 
 ## 00-overview 总览
 
