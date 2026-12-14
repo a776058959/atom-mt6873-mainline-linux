@@ -57,6 +57,8 @@ cleanup_mounts()
 	umount /newroot/proc 2>/dev/null
 	umount /newroot/run 2>/dev/null
 	umount /newroot/tmp 2>/dev/null
+	umount /newroot/usr/share 2>/dev/null
+	umount /newroot/usr/bin 2>/dev/null
 	umount /newroot 2>/dev/null
 	umount /overlay 2>/dev/null
 	umount /arch 2>/dev/null
@@ -76,92 +78,54 @@ echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
 watchdog_pid=$!
 
 count=0
-while [ ! -b /dev/sdc58 ] && [ "$count" -lt 60 ]; do
+while [ ! -b /dev/sdc61 ] && [ "$count" -lt 60 ]; do
 	sleep 1
 	count=$((count + 1))
 done
-log "ufs_cust_wait_seconds=$count"
-if [ ! -b /dev/sdc58 ]; then
-	log "ufs_cust_device=absent"
+log "linuxdata_wait_seconds=$count"
+mkdir -p /newroot
+mount -t ext4 /dev/sdc61 /newroot
+root_rc=$?
+log "linuxdata_mount_rc=$root_rc"
+if [ "$root_rc" -ne 0 ]; then
+	log "linuxdata_mount=failed"
 	kill "$watchdog_pid" 2>/dev/null
 	echo c > /proc/sysrq-trigger 2>/dev/null
 	while :; do sleep 60; done
 fi
-
-mkdir -p /arch /overlay /newroot
-mount -t ext4 -o ro,noload /dev/sdc58 /arch
-mount_rc=$?
-log "cust_mount_rc=$mount_rc"
-if [ "$mount_rc" -ne 0 ]; then
-	log "cust_mount=failed"
-	cleanup_mounts
-	kill "$watchdog_pid" 2>/dev/null
-	echo c > /proc/sysrq-trigger 2>/dev/null
-	while :; do sleep 60; done
+if [ -f /denial.pkg.tar.zst ] && [ ! -f /newroot/root/denial.pkg.tar.zst ]; then
+	cp /denial.pkg.tar.zst /newroot/root/denial.pkg.tar.zst
+	log "denial_pkg_copied=yes"
 fi
-log "cust_os=$(tr '\n' ',' < /arch/etc/os-release 2>/dev/null)"
-
-mount -t tmpfs -o mode=0755 tmpfs /overlay
-tmpfs_rc=$?
-log "overlay_tmpfs_rc=$tmpfs_rc"
-# The tmpfs mount covers any directories created at these paths earlier.
-if [ "$tmpfs_rc" -ne 0 ] || ! mkdir -p /overlay/upper /overlay/work; then
-	log "overlay_setup=failed"
-	cleanup_mounts
-	kill "$watchdog_pid" 2>/dev/null
-	echo c > /proc/sysrq-trigger 2>/dev/null
-	while :; do sleep 60; done
-fi
-mount -t overlay overlay \
-	-o lowerdir=/arch,upperdir=/overlay/upper,workdir=/overlay/work \
-	/newroot
-overlay_rc=$?
-log "overlay_mount_rc=$overlay_rc"
-if [ "$overlay_rc" -ne 0 ]; then
-	cleanup_mounts
-	kill "$watchdog_pid" 2>/dev/null
-	echo c > /proc/sysrq-trigger 2>/dev/null
-	while :; do sleep 60; done
-fi
-
+for tool in /bin/sh /usr/bin/mount /usr/bin/systemctl; do
+	if [ -x "/newroot$tool" ]; then
+		log "rootfs_tool=$tool:ok"
+	else
+		log "rootfs_tool=$tool:missing"
+	fi
+done
 log "systemd_version=$(chroot /newroot /usr/lib/systemd/systemd --version 2>/dev/null | head -n 1)"
 
-mkdir -p /newroot/proc /newroot/sys /newroot/dev
-mkdir -p /newroot/run /newroot/tmp
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/tmp
 mount -t sysfs sysfs /newroot/sys
-if ! mount -t tmpfs -o mode=0755,nosuid,noexec tmpfs /newroot/dev ||
-	! mkdir -p /newroot/dev/pts /newroot/dev/shm ||
-	! mknod -m 666 /newroot/dev/null c 1 3 ||
-	! mknod -m 666 /newroot/dev/zero c 1 5 ||
-	! mknod -m 666 /newroot/dev/full c 1 7 ||
-	! mknod -m 666 /newroot/dev/random c 1 8 ||
-	! mknod -m 666 /newroot/dev/urandom c 1 9 ||
-	! mknod -m 666 /newroot/dev/tty c 5 0 ||
-	! mknod -m 600 /newroot/dev/console c 5 1 ||
-	! mknod -m 600 /newroot/dev/kmsg c 1 11; then
-	log "private_dev_setup=failed"
-	cleanup_mounts
-	kill "$watchdog_pid" 2>/dev/null
-	echo c > /proc/sysrq-trigger 2>/dev/null
-	while :; do sleep 60; done
-fi
-log "private_dev_setup=ok"
-# BusyBox unshare marks this mount point private before mounting PID-local proc.
-if ! mount --bind /newroot/proc /newroot/proc; then
-	log "proc_mountpoint_setup=failed"
-	cleanup_mounts
-	kill "$watchdog_pid" 2>/dev/null
-	echo c > /proc/sysrq-trigger 2>/dev/null
-	while :; do sleep 60; done
-fi
+mount -t proc proc /newroot/proc
+mount -t devtmpfs devtmpfs /newroot/dev
+mkdir -p /newroot/dev/pts /newroot/dev/shm
+mount -t devpts devpts /newroot/dev/pts
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /newroot/dev/shm
 mkdir -p /newroot/sys/fs/cgroup
 mount -t cgroup2 cgroup2 /newroot/sys/fs/cgroup
 mount -t tmpfs -o mode=0755 tmpfs /newroot/run
 mount -t tmpfs -o mode=1777 tmpfs /newroot/tmp
-mkdir -p /newroot/run/systemd
-echo atom-systemd-test > /newroot/run/systemd/container
+log "real_boot_mounts=ok"
 
 mkdir -p /newroot/etc/systemd/system
+mkdir -p /newroot/etc/systemd/journald.conf.d
+cat > /newroot/etc/systemd/journald.conf.d/atom.conf <<'EOF'
+[Journal]
+Storage=volatile
+SystemMaxUse=16M
+EOF
 if ! ln -sfn /dev/null /newroot/etc/fstab; then
 	log "fstab_mask=failed"
 	cleanup_mounts
@@ -180,8 +144,8 @@ for unit in \
 	systemd-networkd-wait-online.service \
 	systemd-resolved.service \
 	systemd-timesyncd.service \
-	serial-getty@ttyGS0.service \
 	serial-getty@ttyS0.service \
+	getty@tty1.service \
 	getty@ttyGS0.service; do
 	if ! ln -sfn /dev/null "/newroot/etc/systemd/system/$unit"; then
 		log "unit_mask_failed=$unit"
@@ -210,57 +174,72 @@ mkdir -p /newroot/etc/systemd/system/multi-user.target.wants
 ln -sf ../atom-systemd-ready.service \
 	/newroot/etc/systemd/system/multi-user.target.wants/atom-systemd-ready.service
 
-rm -f /newroot/run/atom-systemd-ready /tmp/systemd-console.log
-export SYSTEMD_LOG_TARGET=kmsg
-export SYSTEMD_LOG_LEVEL=info
-export TERM=vt100
+cat > /newroot/etc/systemd/system/atom-weston.service <<'EOF'
+[Unit]
+Description=Atom Weston DRM session
+After=seatd.service
+Requires=seatd.service
 
-log "systemd_launch=begin"
-container=atom-systemd-test \
-	timeout 90 unshare --pid --fork --mount-proc=/newroot/proc \
-	chroot /newroot /usr/lib/systemd/systemd \
-		--system --unit=multi-user.target \
-		> /tmp/systemd-console.log 2>&1 &
-systemd_pid=$!
-log "systemd_launch_pid=$systemd_pid"
+[Service]
+Environment=XDG_RUNTIME_DIR=/run/user/0
+ExecStart=/usr/bin/weston --backend=drm-backend.so
+Restart=always
+RestartSec=3
 
-ready=no
-count=0
-while [ "$count" -lt 75 ]; do
-	if [ -e /newroot/run/atom-systemd-ready ] &&
-		SYSTEMD_IN_CHROOT=0 chroot /newroot /usr/bin/systemctl \
-			--system --quiet is-active multi-user.target; then
-		ready=yes
-		break
-	fi
-	kill -0 "$systemd_pid" 2>/dev/null || break
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../atom-weston.service /newroot/etc/systemd/system/multi-user.target.wants/atom-weston.service
+
+cat > /newroot/etc/systemd/system/atom-serial-shell.service <<'EOF'
+[Unit]
+Description=Atom USB ACM root shell
+After=dev-ttyGS0.device
+[Service]
+ExecStart=-/usr/bin/agetty --autologin root --noclear ttyGS0 115200 vt100
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../atom-serial-shell.service /newroot/etc/systemd/system/multi-user.target.wants/atom-serial-shell.service
+
+cat > /newroot/etc/systemd/system/atom-diag-dump.service <<'EOF'
+[Unit]
+Description=Atom V219 diagnostic dump to cache
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 15; { date; echo multi-user=$(systemctl is-active multi-user.target); systemctl status serial-getty@ttyGS0.service atom-serial-shell.service --no-pager -l; ls -l /dev/ttyGS*; cat /sys/class/udc/*/state; ps -ef; } > /cache/v219-diag.txt 2>&1'
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../atom-diag-dump.service /newroot/etc/systemd/system/multi-user.target.wants/atom-diag-dump.service
+
+mount -t configfs none /newroot/sys/kernel/config 2>/dev/null
+G=/newroot/sys/kernel/config/usb_gadget/g1
+mkdir -p "$G"
+echo 0x1d6b > "$G/idVendor"
+echo 0x0104 > "$G/idProduct"
+mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409"
+echo atom-v218 > "$G/strings/0x409/serialnumber"
+echo dsh > "$G/strings/0x409/manufacturer"
+echo atom-mainline > "$G/strings/0x409/product"
+echo acm > "$G/configs/c.1/strings/0x409/configuration"
+mkdir -p "$G/functions/acm.GS0"
+ln -sfn "$G/functions/acm.GS0" "$G/configs/c.1/acm.GS0"
+udc=none
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+	udc=$(ls /newroot/sys/class/udc 2>/dev/null | head -n 1)
+	[ -n "$udc" ] && break
 	sleep 1
-	count=$((count + 1))
 done
-log "systemd_wait_seconds=$count"
-log "systemd_multi_user_ready=$ready"
-log "systemd_alive=$(kill -0 "$systemd_pid" 2>/dev/null && echo yes || echo no)"
-
-if [ "$ready" = yes ]; then
-	sleep 5
+log "gadget_udc=${udc:-none}"
+if [ -n "$udc" ]; then
+	echo "$udc" > "$G/UDC"
+	log "gadget_bind_rc=$?"
 fi
-
-kill "$systemd_pid" 2>/dev/null
-sleep 2
-kill -9 "$systemd_pid" 2>/dev/null
-wait "$systemd_pid" 2>/dev/null
-systemd_rc=$?
-log "systemd_exit_status=$systemd_rc"
-log "systemd_ready_file=$( [ -e /newroot/run/atom-systemd-ready ] && echo present || echo absent )"
-log_file /tmp/systemd-console.log systemd_console 240
-
-cleanup_mounts
-log "mount_cleanup=complete"
+sync
+log "switch_root=begin"
 kill "$watchdog_pid" 2>/dev/null
-log "watchdog=cancelled"
-log "forcing one controlled panic to preserve the systemd diagnostic log"
-echo c > /proc/sysrq-trigger 2>/dev/null
-
-while :; do
-	sleep 60
-done
+exec switch_root /newroot /usr/lib/systemd/systemd --system
