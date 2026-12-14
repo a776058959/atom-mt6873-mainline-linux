@@ -1,3 +1,5 @@
+[English](README.md) | [中文](README.zh-CN.md)
+
 # Redmi 10X 5G (atom / MT6873) — mainline Linux bring-up
 
 Porting notes, device tree, kernel patches and CI for running **mainline
